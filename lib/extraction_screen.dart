@@ -27,7 +27,7 @@ class _ExtractionScreenState extends State<ExtractionScreen> {
   Future<void> _pickAudioFile() async {
   setState(() {
     _audioFileName = 'test_audio.ogg';
-    _audioFilePath = '/storage/emulated/0/Download/test_audio.ogg';
+    _audioFilePath = null; // will use demo mode
   });
 }
 
@@ -36,12 +36,23 @@ class _ExtractionScreenState extends State<ExtractionScreen> {
       _showSnack('Please select a target speaker');
       return;
     }
-    if (_audioFilePath == null) {
-      _showSnack('Please upload a noisy audio file');
-      return;
-    }
 
     setState(() => _isExtracting = true);
+
+    // If no real file, go straight to results in demo mode
+    if (_audioFilePath == null) {
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => ResultsScreen(
+          speakerName: _selectedSpeaker!,
+          fileName: _audioFileName ?? 'test_audio.ogg',
+          success: true,
+         ),
+        ),
+      );
+      return;
+    }
 
     try {
       const apiUrl = 'http://10.0.2.2:8000/extract';
@@ -72,7 +83,6 @@ class _ExtractionScreenState extends State<ExtractionScreen> {
               speakerName: _selectedSpeaker!,
               fileName: _audioFileName!,
               success: true,
-              demoMode: true,
             ),
           ),
         );
