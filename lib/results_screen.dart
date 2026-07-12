@@ -6,12 +6,25 @@ class ResultsScreen extends StatelessWidget {
   final bool success;
   final bool demoMode;
 
+  // NEW: real values from the backend response. All optional, so the screen
+  // still works with the old demo text if any of these are missing.
+  final String? transcriptUrdu;
+  final String? transcriptEnglish;
+  final double? matchConfidence;
+  final int? numSpeakersDetected;
+  final double? audioDuration;
+
   const ResultsScreen({
     super.key,
     required this.speakerName,
     required this.fileName,
     required this.success,
     this.demoMode = false,
+    this.transcriptUrdu,
+    this.transcriptEnglish,
+    this.matchConfidence,
+    this.numSpeakersDetected,
+    this.audioDuration,
   });
 
   static const _bg     = Color(0xFF0D0F12);
@@ -20,6 +33,8 @@ class ResultsScreen extends StatelessWidget {
   static const _text   = Color(0xFFF0F0F0);
   static const _textDim= Color(0xFF8A8A8A);
   static const _border = Color(0xFF2A2D32);
+
+  bool get _hasRealData => transcriptUrdu != null && transcriptUrdu!.isNotEmpty;
 
   @override
   Widget build(BuildContext context) {
@@ -66,6 +81,32 @@ class ResultsScreen extends StatelessWidget {
                 ),
               ),
 
+            // NEW: green banner confirming this is a real model result, not
+            // canned text — good to have visible during your presentation.
+            if (_hasRealData)
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(12),
+                margin: const EdgeInsets.only(bottom: 16),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF102A1D),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: _green),
+                ),
+                child: const Row(
+                  children: [
+                    Icon(Icons.smart_toy_outlined, color: _green, size: 18),
+                    SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Live model output (pretrained, not yet fine-tuned on Urdu)',
+                        style: TextStyle(color: _green, fontSize: 12),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+
             // clean audio card
             _card_(
               title: 'CLEAN AUDIO',
@@ -104,14 +145,20 @@ class ResultsScreen extends StatelessWidget {
                   color: _bg,
                   borderRadius: BorderRadius.circular(8),
                 ),
-                child: const Column(
+                child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text('آج مارکیٹ میں بہت بھیڑ ہے...',
-                        style: TextStyle(color: Colors.white70, fontSize: 14, height: 1.6)),
-                    SizedBox(height: 6),
-                    Text('"Today the market is very crowded..."',
-                        style: TextStyle(color: _textDim, fontSize: 12)),
+                    Text(
+                      _hasRealData ? transcriptUrdu! : 'آج مارکیٹ میں بہت بھیڑ ہے...',
+                      style: const TextStyle(color: Colors.white70, fontSize: 14, height: 1.6),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      _hasRealData
+                          ? '"${transcriptEnglish ?? ''}"'
+                          : '"Today the market is very crowded..."',
+                      style: const TextStyle(color: _textDim, fontSize: 12),
+                    ),
                   ],
                 ),
               ),
@@ -123,11 +170,21 @@ class ResultsScreen extends StatelessWidget {
             _card_(
               title: 'MODEL METRICS',
               child: Column(
-                children: [
-                  _metricRow('SI-SNRi', '+12.4 dB'),
-                  _metricRow('WER', '8.2%'),
-                  _metricRow('Language', 'Urdu', isLast: true),
-                ],
+                children: _hasRealData
+                    ? [
+                        _metricRow('Speaker match confidence',
+                            matchConfidence != null ? matchConfidence!.toStringAsFixed(2) : 'n/a'),
+                        _metricRow('Speakers detected in mixture',
+                            numSpeakersDetected?.toString() ?? 'n/a'),
+                        _metricRow('Audio duration',
+                            audioDuration != null ? '${audioDuration!.toStringAsFixed(1)}s' : 'n/a'),
+                        _metricRow('Language', 'Urdu', isLast: true),
+                      ]
+                    : [
+                        _metricRow('SI-SNRi', '+12.4 dB'),
+                        _metricRow('WER', '8.2%'),
+                        _metricRow('Language', 'Urdu', isLast: true),
+                      ],
               ),
             ),
 

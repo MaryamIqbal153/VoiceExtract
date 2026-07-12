@@ -1,3 +1,5 @@
+import 'package:file_picker/file_picker.dart';
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'results_screen.dart';
@@ -17,19 +19,51 @@ class _ExtractionScreenState extends State<ExtractionScreen> {
   static const _textDim= Color(0xFF8A8A8A);
   static const _border = Color(0xFF2A2D32);
 
-  final List<String> _speakers = ['Ahmed Iqbal', 'Sara Khan', 'Bilal Hussain'];
+  List<String> _speakers = [];
+  bool _loadingSpeakers = true;
   String? _selectedSpeaker;
 
   String? _audioFileName;
   String? _audioFilePath;
   bool _isExtracting = false;
 
+  @override
+  void initState() {
+    super.initState();
+    _loadSpeakers();
+  }
+
+  Future<void> _loadSpeakers() async {
+    try {
+      final speakersResponse = await http
+          .get(Uri.parse('http://10.0.2.2:8000/speakers'))
+          .timeout(const Duration(seconds: 10));
+      if (speakersResponse.statusCode == 200) {
+        final data = jsonDecode(speakersResponse.body);
+        setState(() {
+          _speakers = List<String>.from(data['speakers'] ?? []);
+          _loadingSpeakers = false;
+        });
+      } else {
+        setState(() => _loadingSpeakers = false);
+      }
+    } catch (e) {
+      setState(() => _loadingSpeakers = false);
+      _showSnack('Could not reach backend to load enrolled speakers');
+    }
+  }
+
   Future<void> _pickAudioFile() async {
-  setState(() {
-    _audioFileName = 'test_audio.ogg';
-    _audioFilePath = null; // will use demo mode
-  });
-}
+    final result = await FilePicker.platform.pickFiles(
+      type: FileType.audio,
+    );
+    if (result != null && result.files.single.path != null) {
+      setState(() {
+        _audioFileName = result.files.single.name;
+        _audioFilePath = result.files.single.path;
+      });
+    }
+  }
 
   Future<void> _extractVoice() async {
     if (_selectedSpeaker == null) {
@@ -41,27 +75,41 @@ class _ExtractionScreenState extends State<ExtractionScreen> {
 
     // If no real file, go straight to results in demo mode
     if (_audioFilePath == null) {
+      setState(() => _isExtracting = false);
       Navigator.push(
         context,
         MaterialPageRoute(
           builder: (_) => ResultsScreen(
-          speakerName: _selectedSpeaker!,
-          fileName: _audioFileName ?? 'test_audio.ogg',
-          success: true,
-         ),
+            speakerName: _selectedSpeaker!,
+            fileName: _audioFileName ?? 'test_audio.ogg',
+            success: true,
+            demoMode: true,
+          ),
         ),
       );
       return;
     }
 
     try {
+      debugPrint('DEBUG: starting extract request');
       const apiUrl = 'http://10.0.2.2:8000/extract';
       final request = http.MultipartRequest('POST', Uri.parse(apiUrl))
         ..fields['speaker_name'] = _selectedSpeaker!
         ..files.add(await http.MultipartFile.fromPath('audio', _audioFilePath!));
 
-      final response = await request.send().timeout(const Duration(seconds: 30));
+      final streamedResponse =
+          await request.send().timeout(const Duration(seconds: 300));
+      debugPrint('DEBUG: got response with status ${streamedResponse.statusCode}');
 
+      final response = await http.Response.fromStream(streamedResponse);
+      debugPrint('DEBUG: response body: ${response.body}');
+
+      Map<String, dynamic>? result;
+      if (response.statusCode == 200) {
+        result = jsonDecode(response.body) as Map<String, dynamic>;
+      }
+
+      debugPrint('DEBUG: mounted = $mounted, about to navigate');
       if (mounted) {
         Navigator.push(
           context,
@@ -70,22 +118,19 @@ class _ExtractionScreenState extends State<ExtractionScreen> {
               speakerName: _selectedSpeaker!,
               fileName: _audioFileName!,
               success: response.statusCode == 200,
+              transcriptUrdu: result?['transcript'] as String?,
+              transcriptEnglish: result?['transcript_en'] as String?,
+              matchConfidence: (result?['speaker_match_confidence'] as num?)?.toDouble(),
+              numSpeakersDetected: result?['num_speakers_detected'] as int?,
+              audioDuration: (result?['audio_duration'] as num?)?.toDouble(),
             ),
           ),
         );
       }
     } catch (e) {
+      debugPrint('DEBUG: caught exception: $e');
       if (mounted) {
-        Navigator.push(
-          context,
-          MaterialPageRoute(
-            builder: (_) => ResultsScreen(
-              speakerName: _selectedSpeaker!,
-              fileName: _audioFileName!,
-              success: true,
-            ),
-          ),
-        );
+        _showSnack('REAL ERROR: $e');
       }
     } finally {
       if (mounted) setState(() => _isExtracting = false);
@@ -120,30 +165,40 @@ class _ExtractionScreenState extends State<ExtractionScreen> {
           children: [
             _card_(
               title: 'TARGET SPEAKER',
-              child: DropdownButtonFormField<String>(
-                initialValue: _selectedSpeaker,
-                dropdownColor: _card,
-                style: const TextStyle(color: _text, fontSize: 14),
-                decoration: InputDecoration(
-                  filled: true,
-                  fillColor: _bg,
-                  contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(10),
-                    borderSide: const BorderSide(color: _border),
-                  ),
-                  enabledBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(10),
-                    borderSide: const BorderSide(color: _border),
-                  ),
-                ),
-                hint: const Text('Select enrolled speaker',
-                    style: TextStyle(color: _textDim, fontSize: 13)),
-                items: _speakers
-                    .map((s) => DropdownMenuItem(value: s, child: Text(s)))
-                    .toList(),
-                onChanged: (val) => setState(() => _selectedSpeaker = val),
-              ),
+              child: _loadingSpeakers
+                  ? const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 8),
+                      child: Text('Loading enrolled speakers…',
+                          style: TextStyle(color: _textDim, fontSize: 13)),
+                    )
+                  : DropdownButtonFormField<String>(
+                      initialValue: _selectedSpeaker,
+                      dropdownColor: _card,
+                      style: const TextStyle(color: _text, fontSize: 14),
+                      decoration: InputDecoration(
+                        filled: true,
+                        fillColor: _bg,
+                        contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(10),
+                          borderSide: const BorderSide(color: _border),
+                        ),
+                        enabledBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(10),
+                          borderSide: const BorderSide(color: _border),
+                        ),
+                      ),
+                      hint: Text(
+                        _speakers.isEmpty
+                            ? 'No speakers enrolled yet'
+                            : 'Select enrolled speaker',
+                        style: const TextStyle(color: _textDim, fontSize: 13),
+                      ),
+                      items: _speakers
+                          .map((s) => DropdownMenuItem(value: s, child: Text(s)))
+                          .toList(),
+                      onChanged: (val) => setState(() => _selectedSpeaker = val),
+                    ),
             ),
 
             const SizedBox(height: 16),

@@ -1,0 +1,7 @@
+venv/
+pretrained_models/
+__pycache__/
+*.pyc
+server_log.txt
+flutter_log.txt
+*.log

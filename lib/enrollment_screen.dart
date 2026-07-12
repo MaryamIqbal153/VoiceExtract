@@ -1,3 +1,4 @@
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:record/record.dart';
 import 'package:http/http.dart' as http;
@@ -27,6 +28,17 @@ class _EnrollmentScreenState extends State<EnrollmentScreen> {
   static const _text     = Color(0xFFF0F0F0);
   static const _textDim  = Color(0xFF8A8A8A);
   static const _border   = Color(0xFF2A2D32);
+
+  Future<void> _pickSavedSample() async {
+    final result = await FilePicker.platform.pickFiles(type: FileType.audio);
+    if (result != null && result.files.single.path != null) {
+      setState(() {
+        _recordedFilePath = result.files.single.path;
+        _uploadSuccess    = false;
+        _statusMessage    = 'Sample loaded: ${result.files.single.name}';
+      });
+    }
+  }
 
   Future<void> _startRecording() async {
     final micOk = await Permission.microphone.request();
@@ -209,6 +221,13 @@ class _EnrollmentScreenState extends State<EnrollmentScreen> {
                     const Text('✅  Sample recorded and ready',
                         style: TextStyle(color: Color(0xFF1D9E75), fontSize: 13)),
                   ],
+                  const SizedBox(height: 16),
+                  TextButton.icon(
+                    onPressed: _isRecording ? null : _pickSavedSample,
+                    icon: const Icon(Icons.upload_file, color: _textDim, size: 18),
+                    label: const Text('Or upload a saved audio file',
+                        style: TextStyle(color: _textDim, fontSize: 13)),
+                  ),
                 ],
               ),
             ),
