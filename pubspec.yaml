@@ -39,6 +39,7 @@ dependencies:
   permission_handler: ^12.0.3
   path_provider: ^2.1.6
   file_picker: 10.3.10
+  audioplayers: ^6.8.1
 dev_dependencies:
   flutter_test:
     sdk: flutter

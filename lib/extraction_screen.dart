@@ -3,6 +3,9 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'results_screen.dart';
+import 'app_theme.dart';
+import 'api_config.dart';
+import 'dart:typed_data';
 
 class ExtractionScreen extends StatefulWidget {
   const ExtractionScreen({super.key});
@@ -12,13 +15,6 @@ class ExtractionScreen extends StatefulWidget {
 }
 
 class _ExtractionScreenState extends State<ExtractionScreen> {
-  static const _bg     = Color(0xFF0D0F12);
-  static const _card   = Color(0xFF161A1F);
-  static const _green  = Color(0xFF1D9E75);
-  static const _text   = Color(0xFFF0F0F0);
-  static const _textDim= Color(0xFF8A8A8A);
-  static const _border = Color(0xFF2A2D32);
-
   List<String> _speakers = [];
   bool _loadingSpeakers = true;
   String? _selectedSpeaker;
@@ -26,6 +22,7 @@ class _ExtractionScreenState extends State<ExtractionScreen> {
   String? _audioFileName;
   String? _audioFilePath;
   bool _isExtracting = false;
+  Uint8List? _audioFileBytes;
 
   @override
   void initState() {
@@ -36,8 +33,8 @@ class _ExtractionScreenState extends State<ExtractionScreen> {
   Future<void> _loadSpeakers() async {
     try {
       final speakersResponse = await http
-          .get(Uri.parse('http://10.0.2.2:8000/speakers'))
-          .timeout(const Duration(seconds: 10));
+        .get(Uri.parse('${ApiConfig.baseUrl}/speakers'))
+        .timeout(const Duration(seconds: 10));
       if (speakersResponse.statusCode == 200) {
         final data = jsonDecode(speakersResponse.body);
         setState(() {
@@ -56,46 +53,57 @@ class _ExtractionScreenState extends State<ExtractionScreen> {
   Future<void> _pickAudioFile() async {
     final result = await FilePicker.platform.pickFiles(
       type: FileType.audio,
+      withData: true,
     );
-    if (result != null && result.files.single.path != null) {
+    if (result != null) {
+      final file = result.files.single;
       setState(() {
-        _audioFileName = result.files.single.name;
-        _audioFilePath = result.files.single.path;
+        _audioFileName  = file.name;
+        _audioFilePath  = file.path;
+        _audioFileBytes = file.bytes;
       });
     }
   }
 
-  Future<void> _extractVoice() async {
-    if (_selectedSpeaker == null) {
-      _showSnack('Please select a target speaker');
-      return;
-    }
+   Future<void> _extractVoice() async {
+    final List<String> missing = [];
+    if (_selectedSpeaker == null) missing.add('Target speaker');
+    if (_audioFilePath == null && _audioFileBytes == null) missing.add('Noisy audio file');
 
-    setState(() => _isExtracting = true);
-
-    // If no real file, go straight to results in demo mode
-    if (_audioFilePath == null) {
-      setState(() => _isExtracting = false);
-      Navigator.push(
-        context,
-        MaterialPageRoute(
-          builder: (_) => ResultsScreen(
-            speakerName: _selectedSpeaker!,
-            fileName: _audioFileName ?? 'test_audio.ogg',
-            success: true,
-            demoMode: true,
-          ),
+    if (missing.isNotEmpty) {
+      await showDialog(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Missing information'),
+          content: Text('Please provide the following before extracting:\n\n• ${missing.join('\n• ')}'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('OK'),
+            ),
+          ],
         ),
       );
       return;
     }
 
+    setState(() => _isExtracting = true);
+
     try {
       debugPrint('DEBUG: starting extract request');
-      const apiUrl = 'http://10.0.2.2:8000/extract';
+      final apiUrl = '${ApiConfig.baseUrl}/extract';
       final request = http.MultipartRequest('POST', Uri.parse(apiUrl))
-        ..fields['speaker_name'] = _selectedSpeaker!
-        ..files.add(await http.MultipartFile.fromPath('audio', _audioFilePath!));
+        ..fields['speaker_name'] = _selectedSpeaker!;
+
+      if (_audioFileBytes != null) {
+        request.files.add(http.MultipartFile.fromBytes(
+          'audio',
+          _audioFileBytes!,
+          filename: _audioFileName ?? 'noisy.wav',
+        ));
+      } else {
+        request.files.add(await http.MultipartFile.fromPath('audio', _audioFilePath!));
+      }
 
       final streamedResponse =
           await request.send().timeout(const Duration(seconds: 300));
@@ -123,6 +131,9 @@ class _ExtractionScreenState extends State<ExtractionScreen> {
               matchConfidence: (result?['speaker_match_confidence'] as num?)?.toDouble(),
               numSpeakersDetected: result?['num_speakers_detected'] as int?,
               audioDuration: (result?['audio_duration'] as num?)?.toDouble(),
+              extractedAudioFilename: result?['extracted_audio_filename'] as String?,
+              noisyAudioBytes: _audioFileBytes,
+              enrollmentAudioFilename: result?['enrollment_audio_filename'] as String?,
             ),
           ),
         );
@@ -139,23 +150,22 @@ class _ExtractionScreenState extends State<ExtractionScreen> {
 
   void _showSnack(String msg) {
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(msg), backgroundColor: _card),
+      SnackBar(content: Text(msg), backgroundColor: AppTheme.card),
     );
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: _bg,
+      backgroundColor: AppTheme.bg,
       appBar: AppBar(
-        backgroundColor: _bg,
+        backgroundColor: AppTheme.bg,
         elevation: 0,
         leading: IconButton(
-          icon: const Icon(Icons.arrow_back, color: _textDim),
+          icon: const Icon(Icons.arrow_back, color: AppTheme.textSecondary),
           onPressed: () => Navigator.pop(context),
         ),
-        title: const Text('Extract Voice',
-            style: TextStyle(color: _text, fontSize: 16, fontWeight: FontWeight.w600)),
+        title: const Text('Extract Voice', style: AppTheme.heading),
         centerTitle: true,
       ),
       body: SingleChildScrollView(
@@ -163,36 +173,21 @@ class _ExtractionScreenState extends State<ExtractionScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            _card_(
+            SectionCard(
               title: 'TARGET SPEAKER',
               child: _loadingSpeakers
                   ? const Padding(
                       padding: EdgeInsets.symmetric(vertical: 8),
-                      child: Text('Loading enrolled speakers…',
-                          style: TextStyle(color: _textDim, fontSize: 13)),
+                      child: Text('Loading enrolled speakers…', style: AppTheme.bodyDim),
                     )
                   : DropdownButtonFormField<String>(
                       initialValue: _selectedSpeaker,
-                      dropdownColor: _card,
-                      style: const TextStyle(color: _text, fontSize: 14),
-                      decoration: InputDecoration(
-                        filled: true,
-                        fillColor: _bg,
-                        contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(10),
-                          borderSide: const BorderSide(color: _border),
-                        ),
-                        enabledBorder: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(10),
-                          borderSide: const BorderSide(color: _border),
-                        ),
-                      ),
+                      dropdownColor: AppTheme.card,
+                      style: const TextStyle(color: AppTheme.textPrimary, fontSize: 14),
+                      decoration: AppTheme.fieldDecoration(),
                       hint: Text(
-                        _speakers.isEmpty
-                            ? 'No speakers enrolled yet'
-                            : 'Select enrolled speaker',
-                        style: const TextStyle(color: _textDim, fontSize: 13),
+                        _speakers.isEmpty ? 'No speakers enrolled yet' : 'Select enrolled speaker',
+                        style: AppTheme.bodyDim,
                       ),
                       items: _speakers
                           .map((s) => DropdownMenuItem(value: s, child: Text(s)))
@@ -203,13 +198,13 @@ class _ExtractionScreenState extends State<ExtractionScreen> {
 
             const SizedBox(height: 16),
 
-            _card_(
+            SectionCard(
               title: 'NOISY AUDIO FILE',
               child: Column(
                 children: [
                   const Text(
                     'Upload a recording from a crowded environment',
-                    style: TextStyle(color: _textDim, fontSize: 13),
+                    style: AppTheme.bodyDim,
                   ),
                   const SizedBox(height: 14),
                   GestureDetector(
@@ -218,26 +213,25 @@ class _ExtractionScreenState extends State<ExtractionScreen> {
                       width: double.infinity,
                       padding: const EdgeInsets.symmetric(vertical: 16),
                       decoration: BoxDecoration(
-                        color: _bg,
+                        color: AppTheme.bg,
                         borderRadius: BorderRadius.circular(10),
                         border: Border.all(
-                          color: _audioFileName != null ? _green : _border,
+                          color: _audioFileName != null ? AppTheme.accentSolid : AppTheme.border,
+                          width: _audioFileName != null ? 1.4 : 1,
                         ),
                       ),
                       child: Column(
                         children: [
                           Icon(
-                            _audioFileName != null
-                                ? Icons.check_circle_outline
-                                : Icons.upload_file,
-                            color: _audioFileName != null ? _green : _textDim,
+                            _audioFileName != null ? Icons.check_circle_outline : Icons.upload_file,
+                            color: _audioFileName != null ? AppTheme.accentSolid : AppTheme.textSecondary,
                             size: 28,
                           ),
                           const SizedBox(height: 8),
                           Text(
                             _audioFileName ?? 'Tap to choose audio file',
                             style: TextStyle(
-                              color: _audioFileName != null ? _green : _textDim,
+                              color: _audioFileName != null ? AppTheme.accentSolid : AppTheme.textSecondary,
                               fontSize: 13,
                             ),
                             overflow: TextOverflow.ellipsis,
@@ -252,59 +246,15 @@ class _ExtractionScreenState extends State<ExtractionScreen> {
 
             const SizedBox(height: 24),
 
-            SizedBox(
-              width: double.infinity,
-              height: 54,
-              child: ElevatedButton(
-                onPressed: _isExtracting ? null : _extractVoice,
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: _green,
-                  disabledBackgroundColor: _green.withValues(alpha: 0.4),
-                  shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12)),
-                ),
-                child: _isExtracting
-                    ? const SizedBox(
-                        width: 22, height: 22,
-                        child: CircularProgressIndicator(
-                            color: Colors.white, strokeWidth: 2.5))
-                    : const Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Text('Extract Voice',
-                              style: TextStyle(color: Colors.white,
-                                  fontSize: 16, fontWeight: FontWeight.w600)),
-                          SizedBox(width: 6),
-                          Icon(Icons.arrow_forward, color: Colors.white, size: 18),
-                        ],
-                      ),
-              ),
+            GradientButton(
+              label: 'Extract Voice',
+              icon: Icons.arrow_forward,
+              loading: _isExtracting,
+              onPressed: _isExtracting ? null : _extractVoice,
             ),
             const SizedBox(height: 30),
           ],
         ),
-      ),
-    );
-  }
-
-  Widget _card_({required String title, required Widget child}) {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        color: _card,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: _border),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(title,
-              style: const TextStyle(
-                  color: _textDim, fontSize: 11, letterSpacing: 1.2)),
-          const SizedBox(height: 14),
-          child,
-        ],
       ),
     );
   }

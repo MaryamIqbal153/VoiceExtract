@@ -1,18 +1,25 @@
+import 'dart:typed_data';
+import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/material.dart';
+import 'app_theme.dart';
+import 'api_config.dart';
 
-class ResultsScreen extends StatelessWidget {
+class ResultsScreen extends StatefulWidget {
   final String speakerName;
   final String fileName;
   final bool success;
   final bool demoMode;
 
-  // NEW: real values from the backend response. All optional, so the screen
-  // still works with the old demo text if any of these are missing.
   final String? transcriptUrdu;
   final String? transcriptEnglish;
   final double? matchConfidence;
   final int? numSpeakersDetected;
   final double? audioDuration;
+
+  // NEW: what we need to actually play all 3 audios.
+  final String? extractedAudioFilename;   // fetched from backend via /audio/<filename>
+  final String? enrollmentAudioFilename;  // fetched from backend via /audio/<filename>
+  final Uint8List? noisyAudioBytes;       // already in memory, no fetch needed
 
   const ResultsScreen({
     super.key,
@@ -25,30 +32,87 @@ class ResultsScreen extends StatelessWidget {
     this.matchConfidence,
     this.numSpeakersDetected,
     this.audioDuration,
+    this.extractedAudioFilename,
+    this.enrollmentAudioFilename,
+    this.noisyAudioBytes,
   });
 
-  static const _bg     = Color(0xFF0D0F12);
-  static const _card   = Color(0xFF161A1F);
-  static const _green  = Color(0xFF1D9E75);
-  static const _text   = Color(0xFFF0F0F0);
-  static const _textDim= Color(0xFF8A8A8A);
-  static const _border = Color(0xFF2A2D32);
+  @override
+  State<ResultsScreen> createState() => _ResultsScreenState();
+}
 
-  bool get _hasRealData => transcriptUrdu != null && transcriptUrdu!.isNotEmpty;
+class _ResultsScreenState extends State<ResultsScreen> {
+  final AudioPlayer _player = AudioPlayer();
+
+  // which row is currently playing/loading, so we can show the right icon
+  // on the right row. null = nothing playing.
+  String? _activeId;
+  bool _loadingId = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _player.onPlayerComplete.listen((_) {
+      if (mounted) setState(() => _activeId = null);
+    });
+  }
+
+  @override
+  void dispose() {
+    _player.dispose();
+    super.dispose();
+  }
+
+  bool get _hasRealData => widget.transcriptUrdu != null && widget.transcriptUrdu!.isNotEmpty;
+
+  Future<void> _toggle(String id, Future<Source?> Function() buildSource) async {
+    if (_activeId == id) {
+      await _player.stop();
+      setState(() => _activeId = null);
+      return;
+    }
+
+    setState(() {
+      _activeId = id;
+      _loadingId = true;
+    });
+
+    try {
+      final source = await buildSource();
+      if (source == null) {
+        setState(() {
+          _activeId = null;
+          _loadingId = false;
+        });
+        return;
+      }
+      await _player.stop();
+      await _player.play(source);
+    } catch (e) {
+      debugPrint('DEBUG: playback error for $id: $e');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not play audio: $e'), backgroundColor: AppTheme.card),
+        );
+      }
+      setState(() => _activeId = null);
+    } finally {
+      if (mounted) setState(() => _loadingId = false);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: _bg,
+      backgroundColor: AppTheme.bg,
       appBar: AppBar(
-        backgroundColor: _bg,
+        backgroundColor: AppTheme.bg,
         elevation: 0,
         leading: IconButton(
-          icon: const Icon(Icons.arrow_back, color: _textDim),
+          icon: const Icon(Icons.arrow_back, color: AppTheme.textSecondary),
           onPressed: () => Navigator.pop(context),
         ),
-        title: const Text('Results',
-            style: TextStyle(color: _text, fontSize: 16, fontWeight: FontWeight.w600)),
+        title: const Text('Results', style: AppTheme.heading),
         centerTitle: true,
       ),
       body: SingleChildScrollView(
@@ -57,77 +121,90 @@ class ResultsScreen extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
 
-            if (demoMode)
+            if (widget.demoMode)
               Container(
                 width: double.infinity,
                 padding: const EdgeInsets.all(12),
                 margin: const EdgeInsets.only(bottom: 16),
                 decoration: BoxDecoration(
-                  color: const Color(0xFF2A2410),
+                  color: AppTheme.warningBg,
                   borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: const Color(0xFFBA7517)),
+                  border: Border.all(color: AppTheme.warning),
                 ),
                 child: const Row(
                   children: [
-                    Icon(Icons.info_outline, color: Color(0xFFEF9F27), size: 18),
+                    Icon(Icons.info_outline, color: AppTheme.warning, size: 18),
                     SizedBox(width: 8),
                     Expanded(
                       child: Text(
                         'Demo mode — backend not connected yet',
-                        style: TextStyle(color: Color(0xFFEF9F27), fontSize: 12),
+                        style: TextStyle(color: AppTheme.warning, fontSize: 12),
                       ),
                     ),
                   ],
                 ),
               ),
 
-            // NEW: green banner confirming this is a real model result, not
-            // canned text — good to have visible during your presentation.
             if (_hasRealData)
               Container(
                 width: double.infinity,
                 padding: const EdgeInsets.all(12),
                 margin: const EdgeInsets.only(bottom: 16),
                 decoration: BoxDecoration(
-                  color: const Color(0xFF102A1D),
+                  color: const Color(0xFFE6F5F0),
                   borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: _green),
+                  border: Border.all(color: AppTheme.accentSolid),
                 ),
                 child: const Row(
                   children: [
-                    Icon(Icons.smart_toy_outlined, color: _green, size: 18),
+                    Icon(Icons.smart_toy_outlined, color: AppTheme.accentSolid, size: 18),
                     SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        'Live model output (pretrained, not yet fine-tuned on Urdu)',
-                        style: TextStyle(color: _green, fontSize: 12),
+                        'Live model output (fine-tuned target speaker extraction, PS4)',
+                        style: TextStyle(color: AppTheme.accentSolid, fontSize: 12),
                       ),
                     ),
                   ],
                 ),
               ),
 
-            // clean audio card
-            _card_(
-              title: 'CLEAN AUDIO',
+            // ---- Playback card: all 3 audios ----
+            SectionCard(
+              title: 'AUDIO PLAYBACK',
               child: Column(
                 children: [
-                  _fakeWaveform(),
+                  _playRow(
+                    id: 'enrollment',
+                    label: 'Enrollment sample',
+                    subtitle: widget.speakerName,
+                    enabled: widget.enrollmentAudioFilename != null,
+                    onTap: () => _toggle('enrollment', () async {
+                      if (widget.enrollmentAudioFilename == null) return null;
+                      return UrlSource('${ApiConfig.baseUrl}/audio/${widget.enrollmentAudioFilename}');
+                    }),
+                  ),
                   const SizedBox(height: 12),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Container(
-                        width: 44, height: 44,
-                        decoration: const BoxDecoration(
-                          shape: BoxShape.circle, color: _green,
-                        ),
-                        child: const Icon(Icons.play_arrow, color: Colors.white),
-                      ),
-                      const SizedBox(width: 12),
-                      Text('$speakerName · extracted',
-                          style: const TextStyle(color: _textDim, fontSize: 12)),
-                    ],
+                  _playRow(
+                    id: 'mixture',
+                    label: 'Noisy mixture (uploaded)',
+                    subtitle: widget.fileName,
+                    enabled: widget.noisyAudioBytes != null,
+                    onTap: () => _toggle('mixture', () async {
+                      if (widget.noisyAudioBytes == null) return null;
+                      return BytesSource(widget.noisyAudioBytes!);
+                    }),
+                  ),
+                  const SizedBox(height: 12),
+                  _playRow(
+                    id: 'extracted',
+                    label: 'Extracted voice',
+                    subtitle: '${widget.speakerName} · isolated',
+                    enabled: widget.extractedAudioFilename != null,
+                    onTap: () => _toggle('extracted', () async {
+                      if (widget.extractedAudioFilename == null) return null;
+                      return UrlSource('${ApiConfig.baseUrl}/audio/${widget.extractedAudioFilename}');
+                    }),
                   ),
                 ],
               ),
@@ -136,28 +213,28 @@ class ResultsScreen extends StatelessWidget {
             const SizedBox(height: 16),
 
             // transcript card
-            _card_(
+            SectionCard(
               title: 'TRANSCRIPT (URDU / ENGLISH)',
               child: Container(
                 width: double.infinity,
                 padding: const EdgeInsets.all(12),
                 decoration: BoxDecoration(
-                  color: _bg,
+                  color: AppTheme.bg,
                   borderRadius: BorderRadius.circular(8),
                 ),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      _hasRealData ? transcriptUrdu! : 'آج مارکیٹ میں بہت بھیڑ ہے...',
-                      style: const TextStyle(color: Colors.white70, fontSize: 14, height: 1.6),
+                      _hasRealData ? widget.transcriptUrdu! : 'آج مارکیٹ میں بہت بھیڑ ہے...',
+                      style: const TextStyle(color: AppTheme.textPrimary, fontSize: 14, height: 1.6),
                     ),
                     const SizedBox(height: 6),
                     Text(
                       _hasRealData
-                          ? '"${transcriptEnglish ?? ''}"'
+                          ? '"${widget.transcriptEnglish ?? ''}"'
                           : '"Today the market is very crowded..."',
-                      style: const TextStyle(color: _textDim, fontSize: 12),
+                      style: AppTheme.bodyDim,
                     ),
                   ],
                 ),
@@ -167,17 +244,15 @@ class ResultsScreen extends StatelessWidget {
             const SizedBox(height: 16),
 
             // metrics card
-            _card_(
+            SectionCard(
               title: 'MODEL METRICS',
               child: Column(
                 children: _hasRealData
                     ? [
                         _metricRow('Speaker match confidence',
-                            matchConfidence != null ? matchConfidence!.toStringAsFixed(2) : 'n/a'),
-                        _metricRow('Speakers detected in mixture',
-                            numSpeakersDetected?.toString() ?? 'n/a'),
+                            widget.matchConfidence != null ? widget.matchConfidence!.toStringAsFixed(2) : 'n/a'),
                         _metricRow('Audio duration',
-                            audioDuration != null ? '${audioDuration!.toStringAsFixed(1)}s' : 'n/a'),
+                            widget.audioDuration != null ? '${widget.audioDuration!.toStringAsFixed(1)}s' : 'n/a'),
                         _metricRow('Language', 'Urdu', isLast: true),
                       ]
                     : [
@@ -193,15 +268,9 @@ class ResultsScreen extends StatelessWidget {
             SizedBox(
               width: double.infinity,
               height: 54,
-              child: OutlinedButton(
+              child: GradientButton(
+                label: 'Back to Home',
                 onPressed: () => Navigator.popUntil(context, (r) => r.isFirst),
-                style: OutlinedButton.styleFrom(
-                  side: const BorderSide(color: _border),
-                  shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12)),
-                ),
-                child: const Text('Back to Home',
-                    style: TextStyle(color: _text, fontSize: 15, fontWeight: FontWeight.w500)),
               ),
             ),
             const SizedBox(height: 30),
@@ -211,23 +280,64 @@ class ResultsScreen extends StatelessWidget {
     );
   }
 
-  Widget _fakeWaveform() {
-    final heights = [8.0, 20.0, 28.0, 18.0, 32.0, 22.0, 28.0, 14.0, 26.0, 20.0, 10.0];
-    return SizedBox(
-      height: 36,
+  Widget _playRow({
+    required String id,
+    required String label,
+    required String subtitle,
+    required bool enabled,
+    required VoidCallback onTap,
+  }) {
+    final isActive = _activeId == id;
+    final isLoading = isActive && _loadingId;
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: AppTheme.bg,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: isActive ? AppTheme.accentSolid : AppTheme.border),
+      ),
       child: Row(
-        mainAxisAlignment: MainAxisAlignment.center,
-        crossAxisAlignment: CrossAxisAlignment.center,
-        children: heights
-            .map((h) => Container(
-                  width: 4, height: h,
-                  margin: const EdgeInsets.symmetric(horizontal: 2),
-                  decoration: BoxDecoration(
-                    color: _green,
-                    borderRadius: BorderRadius.circular(2),
-                  ),
-                ))
-            .toList(),
+        children: [
+          GestureDetector(
+            onTap: enabled ? onTap : null,
+            child: Container(
+              width: 40,
+              height: 40,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                gradient: enabled ? AppTheme.accentGradient : null,
+                color: enabled ? null : AppTheme.border,
+              ),
+              child: isLoading
+                  ? const Padding(
+                      padding: EdgeInsets.all(10),
+                      child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2.2),
+                    )
+                  : Icon(
+                      isActive ? Icons.stop : Icons.play_arrow,
+                      color: enabled ? Colors.white : AppTheme.textSecondary,
+                      size: 20,
+                    ),
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(label,
+                    style: const TextStyle(
+                        color: AppTheme.textPrimary, fontSize: 13, fontWeight: FontWeight.w600)),
+                Text(
+                  enabled ? subtitle : 'Not available',
+                  style: AppTheme.bodyDim,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -236,38 +346,15 @@ class ResultsScreen extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(vertical: 8),
       decoration: BoxDecoration(
-        border: isLast
-            ? null
-            : const Border(bottom: BorderSide(color: _border, width: 0.5)),
+        border: isLast ? null : const Border(bottom: BorderSide(color: AppTheme.border, width: 0.5)),
       ),
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
-          Text(label, style: const TextStyle(color: _textDim, fontSize: 12)),
+          Text(label, style: AppTheme.bodyDim),
           Text(value,
-              style: const TextStyle(color: _green, fontSize: 13, fontWeight: FontWeight.w500)),
-        ],
-      ),
-    );
-  }
-
-  Widget _card_({required String title, required Widget child}) {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        color: _card,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: _border),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(title,
               style: const TextStyle(
-                  color: _textDim, fontSize: 11, letterSpacing: 1.2)),
-          const SizedBox(height: 14),
-          child,
+                  color: AppTheme.accentSolid, fontSize: 13, fontWeight: FontWeight.w500)),
         ],
       ),
     );

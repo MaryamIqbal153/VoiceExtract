@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:record/record.dart';
@@ -5,6 +6,9 @@ import 'package:http/http.dart' as http;
 import 'package:permission_handler/permission_handler.dart';
 import 'package:path_provider/path_provider.dart';
 import 'extraction_screen.dart';
+import 'app_theme.dart';
+import 'api_config.dart';
+import 'dart:typed_data';
 
 class EnrollmentScreen extends StatefulWidget {
   const EnrollmentScreen({super.key});
@@ -15,27 +19,60 @@ class EnrollmentScreen extends StatefulWidget {
 
 class _EnrollmentScreenState extends State<EnrollmentScreen> {
   final AudioRecorder _recorder = AudioRecorder();
+  final TextEditingController _nameController = TextEditingController();
+
   bool _isRecording = false;
   bool _isUploading = false;
   String? _recordedFilePath;
   String _statusMessage = 'No voice sample recorded yet';
   bool _uploadSuccess = false;
+  Uint8List? _recordedFileBytes;
+  String? _recordedFileName;
+  bool _hasEnrolledSpeakers = false;
 
-  static const _bg       = Color(0xFF0D0F12);
-  static const _card     = Color(0xFF161A1F);
-  static const _green    = Color(0xFF1D9E75);
-  static const _greenDim = Color(0x331D9E75);
-  static const _text     = Color(0xFFF0F0F0);
-  static const _textDim  = Color(0xFF8A8A8A);
-  static const _border   = Color(0xFF2A2D32);
+ @override
+void initState() {
+  super.initState();
+  _checkExistingSpeakers();
+}
+
+Future<void> _checkExistingSpeakers() async {
+  try {
+    final response = await http
+        .get(Uri.parse('${ApiConfig.baseUrl}/speakers'))
+        .timeout(const Duration(seconds: 10));
+    if (response.statusCode == 200) {
+      final data = jsonDecode(response.body);
+      final existing = List<String>.from(data['speakers'] ?? []);
+      if (mounted) setState(() => _hasEnrolledSpeakers = existing.isNotEmpty);
+    }
+  } catch (e) {
+    // silently ignore — worst case, the skip option just doesn't show
+  }
+}
+
+  String _sanitizeSpeakerName(String rawName) {
+    final dotIndex = rawName.lastIndexOf('.');
+    final base = dotIndex > 0 ? rawName.substring(0, dotIndex) : rawName;
+    final cleaned = base.replaceAll(RegExp(r'[^a-zA-Z0-9_\-]'), '_');
+    return cleaned.isEmpty ? '' : cleaned;
+  }
 
   Future<void> _pickSavedSample() async {
-    final result = await FilePicker.platform.pickFiles(type: FileType.audio);
-    if (result != null && result.files.single.path != null) {
+    final result = await FilePicker.platform.pickFiles(
+      type: FileType.audio,
+      withData: true, // forces bytes to be included, needed for web
+    );
+    if (result != null) {
+      final file = result.files.single;
       setState(() {
-        _recordedFilePath = result.files.single.path;
-        _uploadSuccess    = false;
-        _statusMessage    = 'Sample loaded: ${result.files.single.name}';
+        _recordedFilePath  = file.path;
+        _recordedFileBytes = file.bytes;
+        _recordedFileName  = file.name;
+        _uploadSuccess      = false;
+        _statusMessage      = 'Sample loaded: ${file.name}';
+        // Pre-fill the name field, but the user can still edit it freely.
+        _nameController.text = _sanitizeSpeakerName(file.name);
       });
     }
   }
@@ -55,8 +92,13 @@ class _EnrollmentScreenState extends State<EnrollmentScreen> {
     setState(() {
       _isRecording      = true;
       _recordedFilePath = path;
+      _recordedFileBytes  = null;   // clear any previously uploaded file's bytes
+      _recordedFileName   = null;
       _uploadSuccess    = false;
       _statusMessage    = 'Recording… speak clearly for 5–10 seconds';
+      // A live recording has no filename to suggest a name from — leave
+      // whatever the user already typed (or empty) so they can name it
+      // themselves once recording stops.
     });
   }
 
@@ -64,31 +106,103 @@ class _EnrollmentScreenState extends State<EnrollmentScreen> {
     await _recorder.stop();
     setState(() {
       _isRecording   = false;
-      _statusMessage = 'Recording saved! Tap Enroll to continue.';
+      _statusMessage = 'Recording saved! Enter a name below, then tap Enroll.';
     });
   }
 
+  /// Checks the backend's current speaker list. Returns true if the
+  /// upload should proceed (name is free, or user chose to overwrite),
+  /// false if it should be cancelled.
+  Future<bool> _confirmNameIsOkToUse(String speakerName) async {
+    try {
+      final response = await http
+          .get(Uri.parse('${ApiConfig.baseUrl}/speakers'))
+          .timeout(const Duration(seconds: 10));
+      if (response.statusCode != 200) return true; // can't check — don't block the user
+
+      final data = jsonDecode(response.body);
+      final existing = List<String>.from(data['speakers'] ?? []);
+      if (!existing.contains(speakerName)) return true; // name is free
+
+      if (!mounted) return false;
+      final overwrite = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Speaker already exists'),
+          content: Text(
+            'A speaker named "$speakerName" is already enrolled. '
+            'Do you want to overwrite it with this new sample?',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Overwrite'),
+            ),
+          ],
+        ),
+      );
+      return overwrite ?? false;
+    } catch (e) {
+      return true; // if the check itself fails, don't block enrollment over it
+    }
+  }
+
   Future<void> _uploadSample() async {
-    if (_recordedFilePath == null) {
-      setState(() => _statusMessage = 'Please record a voice sample first');
+    if (_recordedFilePath == null && _recordedFileBytes == null) {
+      setState(() => _statusMessage = 'Please record or upload a voice sample first');
       return;
     }
+
+    final speakerName = _nameController.text.trim();
+    if (speakerName.isEmpty) {
+      setState(() => _statusMessage = 'Please enter a name for this speaker');
+      return;
+    }
+
     setState(() {
       _isUploading   = true;
-      _statusMessage = 'Uploading voice sample…';
+      _statusMessage = 'Checking speaker name…';
     });
+
+    final okToProceed = await _confirmNameIsOkToUse(speakerName);
+    if (!okToProceed) {
+      setState(() {
+        _isUploading   = false;
+        _statusMessage = 'Enrollment cancelled — choose a different name to enroll a new speaker.';
+      });
+      return;
+    }
+
+    setState(() => _statusMessage = 'Uploading voice sample…');
+
     try {
-      const apiUrl = 'http://10.0.2.2:8000/enroll';
+      final apiUrl = '${ApiConfig.baseUrl}/enroll';
       final request = http.MultipartRequest('POST', Uri.parse(apiUrl))
-        ..fields['speaker_name'] = 'Speaker_${DateTime.now().millisecondsSinceEpoch}'
-        ..files.add(await http.MultipartFile.fromPath('audio', _recordedFilePath!));
+        ..fields['speaker_name'] = speakerName;
+
+      if (_recordedFileBytes != null) {
+        request.files.add(http.MultipartFile.fromBytes(
+          'audio',
+          _recordedFileBytes!,
+          filename: _recordedFileName ?? 'sample.wav',
+        ));
+      } else {
+        request.files.add(await http.MultipartFile.fromPath('audio', _recordedFilePath!));
+      }
       final response = await request.send().timeout(const Duration(seconds: 30));
       if (response.statusCode == 200) {
         setState(() {
           _uploadSuccess = true;
-          _statusMessage = 'Speaker enrolled successfully!';
+          _statusMessage = 'Speaker "$speakerName" enrolled successfully!';
         });
-      if (mounted) {
+        if (mounted) {
+          setState(() {
+            _hasEnrolledSpeakers = true;
+        });
           await Future.delayed(const Duration(milliseconds: 800));
           if (mounted) {
             Navigator.push(
@@ -115,29 +229,31 @@ class _EnrollmentScreenState extends State<EnrollmentScreen> {
         }
       }
     } finally {
-      setState(() => _isUploading = false);
+      if (mounted) setState(() => _isUploading = false);
     }
   }
 
   @override
   void dispose() {
     _recorder.dispose();
+    _nameController.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: _bg,
+      backgroundColor: AppTheme.bg,
       appBar: AppBar(
-        backgroundColor: _bg,
+        backgroundColor: AppTheme.bg,
         elevation: 0,
         title: Row(
           children: [
             Container(
-              width: 32, height: 32,
+              width: 32,
+              height: 32,
               decoration: BoxDecoration(
-                color: _green,
+                gradient: AppTheme.accentGradient,
                 borderRadius: BorderRadius.circular(8),
               ),
               child: const Icon(Icons.graphic_eq, color: Colors.white, size: 18),
@@ -146,11 +262,8 @@ class _EnrollmentScreenState extends State<EnrollmentScreen> {
             const Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('VoiceExtract',
-                    style: TextStyle(color: _text, fontSize: 16,
-                        fontWeight: FontWeight.w600)),
-                Text('Isolate any voice',
-                    style: TextStyle(color: _textDim, fontSize: 11)),
+                Text('VoiceExtract', style: AppTheme.heading),
+                Text('Isolate any voice', style: AppTheme.bodyDim),
               ],
             ),
           ],
@@ -161,47 +274,50 @@ class _EnrollmentScreenState extends State<EnrollmentScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text('STEP 1 — ENROLL SPEAKER',
-                style: TextStyle(color: _textDim, fontSize: 11,
-                    fontWeight: FontWeight.w500, letterSpacing: 1.2)),
+            const Text('STEP 1 — ENROLL SPEAKER', style: AppTheme.sectionLabel),
             const SizedBox(height: 6),
-            const Text('Record a voice sample of the target speaker',
-                style: TextStyle(color: _text, fontSize: 18,
-                    fontWeight: FontWeight.w600)),
+            const Text(
+              'Record a voice sample of the target speaker',
+              style: TextStyle(
+                color: AppTheme.textPrimary,
+                fontSize: 18,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
             const SizedBox(height: 24),
 
             // record card
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.all(24),
-              decoration: BoxDecoration(
-                color: _card,
-                borderRadius: BorderRadius.circular(16),
-                border: Border.all(color: _border),
-              ),
+            SectionCard(
+              title: 'RECORD VOICE SAMPLE',
               child: Column(
                 children: [
-                  const Text('RECORD VOICE SAMPLE',
-                      style: TextStyle(color: _textDim, fontSize: 11,
-                          letterSpacing: 1.2)),
-                  const SizedBox(height: 20),
                   GestureDetector(
                     onTap: _isRecording ? _stopRecording : _startRecording,
                     child: AnimatedContainer(
                       duration: const Duration(milliseconds: 300),
-                      width: 90, height: 90,
+                      width: 90,
+                      height: 90,
                       decoration: BoxDecoration(
                         shape: BoxShape.circle,
-                        color: _isRecording
-                            ? const Color(0x33E53935) : _greenDim,
+                        gradient: _isRecording ? null : AppTheme.accentGradient,
+                        color: _isRecording ? const Color(0x1AD64545) : null,
                         border: Border.all(
-                          color: _isRecording ? Colors.redAccent : _green,
+                          color: _isRecording ? AppTheme.error : Colors.transparent,
                           width: 2.5,
                         ),
+                        boxShadow: _isRecording
+                            ? []
+                            : [
+                                BoxShadow(
+                                  color: AppTheme.accentEnd.withValues(alpha: 0.25),
+                                  blurRadius: 16,
+                                  offset: const Offset(0, 6),
+                                ),
+                              ],
                       ),
                       child: Icon(
                         _isRecording ? Icons.stop : Icons.mic,
-                        color: _isRecording ? Colors.redAccent : _green,
+                        color: _isRecording ? AppTheme.error : Colors.white,
                         size: 40,
                       ),
                     ),
@@ -209,26 +325,40 @@ class _EnrollmentScreenState extends State<EnrollmentScreen> {
                   const SizedBox(height: 14),
                   Text(
                     _isRecording ? 'Tap to stop recording' : 'Tap to start recording',
-                    style: const TextStyle(color: _textDim, fontSize: 14),
+                    style: AppTheme.bodyDim,
                   ),
                   if (_isRecording) ...[
                     const SizedBox(height: 8),
                     const Text('🔴  Recording in progress…',
-                        style: TextStyle(color: Colors.redAccent, fontSize: 13)),
+                        style: TextStyle(color: AppTheme.error, fontSize: 13)),
                   ],
                   if (_recordedFilePath != null && !_isRecording) ...[
                     const SizedBox(height: 8),
                     const Text('✅  Sample recorded and ready',
-                        style: TextStyle(color: Color(0xFF1D9E75), fontSize: 13)),
+                        style: TextStyle(color: AppTheme.accentSolid, fontSize: 13)),
                   ],
                   const SizedBox(height: 16),
                   TextButton.icon(
                     onPressed: _isRecording ? null : _pickSavedSample,
-                    icon: const Icon(Icons.upload_file, color: _textDim, size: 18),
+                    icon: const Icon(Icons.upload_file, color: AppTheme.textSecondary, size: 18),
                     label: const Text('Or upload a saved audio file',
-                        style: TextStyle(color: _textDim, fontSize: 13)),
+                        style: AppTheme.bodyDim),
                   ),
                 ],
+              ),
+            ),
+
+            const SizedBox(height: 16),
+
+            // NEW: speaker name field — pre-filled from a picked file's
+            // name, but always editable, and required before Enroll.
+            SectionCard(
+              title: 'SPEAKER NAME',
+              child: TextField(
+                controller: _nameController,
+                enabled: !_isRecording,
+                style: const TextStyle(color: AppTheme.textPrimary, fontSize: 14),
+                decoration: AppTheme.fieldDecoration(hint: 'e.g. Ahmed, Mother, Speaker_1'),
               ),
             ),
 
@@ -239,24 +369,28 @@ class _EnrollmentScreenState extends State<EnrollmentScreen> {
               width: double.infinity,
               padding: const EdgeInsets.all(14),
               decoration: BoxDecoration(
-                color: _uploadSuccess ? const Color(0xFF0F3D2A) : _card,
+                color: _uploadSuccess ? const Color(0xFFE6F5F0) : AppTheme.card,
                 borderRadius: BorderRadius.circular(12),
                 border: Border.all(
-                    color: _uploadSuccess ? _green : _border),
+                  color: _uploadSuccess ? AppTheme.accentSolid : AppTheme.border,
+                ),
               ),
               child: Row(
                 children: [
                   Icon(
                     _uploadSuccess ? Icons.check_circle_outline : Icons.info_outline,
-                    color: _uploadSuccess ? _green : _textDim,
+                    color: _uploadSuccess ? AppTheme.accentSolid : AppTheme.textSecondary,
                     size: 18,
                   ),
                   const SizedBox(width: 10),
                   Expanded(
-                    child: Text(_statusMessage,
-                        style: TextStyle(
-                            color: _uploadSuccess ? _green : _textDim,
-                            fontSize: 13)),
+                    child: Text(
+                      _statusMessage,
+                      style: TextStyle(
+                        color: _uploadSuccess ? AppTheme.accentSolid : AppTheme.textSecondary,
+                        fontSize: 13,
+                      ),
+                    ),
                   ),
                 ],
               ),
@@ -264,29 +398,27 @@ class _EnrollmentScreenState extends State<EnrollmentScreen> {
 
             const SizedBox(height: 20),
 
-            // enroll button
-            SizedBox(
-              width: double.infinity,
-              height: 54,
-              child: ElevatedButton(
-                onPressed: (_isUploading || _isRecording) ? null : _uploadSample,
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: _green,
-                  disabledBackgroundColor: _green.withValues(alpha: 0.4),
-                  shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12)),
-                ),
-                child: _isUploading
-                    ? const SizedBox(
-                        width: 22, height: 22,
-                        child: CircularProgressIndicator(
-                            color: Colors.white, strokeWidth: 2.5))
-                    : const Text('Enroll Speaker',
-                        style: TextStyle(color: Colors.white,
-                            fontSize: 16, fontWeight: FontWeight.w600)),
-              ),
+            GradientButton(
+              label: 'Enroll Speaker',
+              loading: _isUploading,
+              onPressed: (_isUploading || _isRecording) ? null : _uploadSample,
             ),
             const SizedBox(height: 30),
+            if (_hasEnrolledSpeakers) ...[
+              const SizedBox(height: 12),
+              TextButton(
+                onPressed: () {
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(builder: (_) => const ExtractionScreen()),
+                  );
+                },
+                child: const Text(
+                  'Already enrolled someone? Skip to Extraction →',
+                  style: TextStyle(color: AppTheme.textSecondary, fontSize: 13),
+                ),
+              ),
+            ],
           ],
         ),
       ),

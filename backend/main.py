@@ -1,3 +1,29 @@
+"""
+VoiceExtract Backend — v3 (Target Speaker Extraction with PS4)
+----------------------------------------------------------------
+This replaces the v2 pipeline (blind SepFormer separation + post-hoc
+speaker matching) with a real target speaker extraction (TSE) model: PS4
+(BSRNN separator + ECAPA-TDNN speaker encoder), fine-tuned on synthetic
+Urdu mixtures.
+
+WHY THIS IS DIFFERENT FROM v2:
+  v2 split every mixture into a FIXED number of streams (2) and picked
+  whichever one matched the enrolled speaker. That only works for exactly
+  2 speakers, which was never the right fit for "extract one voice from a
+  crowded place."
+  PS4 takes the mixture AND the enrolled speaker's voice together, and
+  outputs directly the one target voice — it never needs to know or count
+  how many other people are in the mixture. This is the architecturally
+  correct approach the project's original proposal called for.
+
+CONFIDENCE SCORE: PS4's own internal speaker encoder isn't easily reused
+standalone from outside the model, so we keep the existing, already-proven
+SpeechBrain ECAPA-TDNN model purely as an independent quality check: after
+PS4 extracts a voice, we embed both the enrollment sample and the
+extracted result with ECAPA-TDNN and report their cosine similarity. PS4
+does the extraction; ECAPA-TDNN independently verifies it.
+"""
+
 import os
 import shutil
 import tempfile
@@ -9,11 +35,13 @@ import soundfile as sf
 import torch
 import torchaudio
 from fastapi import FastAPI, File, UploadFile, Form
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse
 
-# Make sure ffmpeg is available for audio conversion (needed for the .m4a/.ogg
-# files your app sends). We reuse the ffmpeg binary that imageio-ffmpeg already
-# downloaded for us, instead of making you install ffmpeg separately.
+# ---------------------------------------------------------------------------
+# 0. ffmpeg setup (unchanged from v2)
+# ---------------------------------------------------------------------------
 def _ensure_ffmpeg_on_path():
     try:
         import imageio_ffmpeg
@@ -31,45 +59,75 @@ def _ensure_ffmpeg_on_path():
 
 _ensure_ffmpeg_on_path()
 
-from pydub import AudioSegment
+from pydub import AudioSegment  # noqa: E402
 
-app = FastAPI(title="VoiceExtract API v2")
+app = FastAPI(title="VoiceExtract API v3 (PS4 Target Speaker Extraction)")
+
+# CORS — needed so the Flutter web build (Chrome) can reach this backend.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 TMP_DIR = Path(tempfile.gettempdir()) / "voiceextract"
 TMP_DIR.mkdir(exist_ok=True)
 
-enrolled_speakers = {}  # { speaker_name: {"embedding": np.ndarray} }
+# in-memory store: { speaker_name: {"embedding": np.ndarray, "enroll_wav": str} }
+enrolled_speakers = {}
 
-print("[startup] Loading models (this reuses what test_models.py already downloaded)...")
+TARGET_SR = 16000
 
-from speechbrain.inference.separation import SepformerSeparation
+# ---------------------------------------------------------------------------
+# 1. Load models
+# ---------------------------------------------------------------------------
+print("[startup] Loading models...")
+
 from speechbrain.inference.speaker import EncoderClassifier
 import whisper
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from inference import BSRNN  # this is the PS4 model code, must sit next to main.py
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 print(f"[startup] Using device: {DEVICE}")
 
-separator = SepformerSeparation.from_hparams(
-    source="speechbrain/sepformer-whamr16k",
-    savedir="pretrained_models/sepformer-whamr16k",
-    run_opts={"device": DEVICE},
+# --- PS4: the actual target speaker extractor ---
+ps4_model = BSRNN(
+    feat_type="consistent", feature_dim=128, num_repeat=6, spk_emb_dim=192,
+    spk_fuse_type="multiply", multi_fuse=False, spk_model="ECAPA_TDNN_GLOB_c512",
+    sr=TARGET_SR, win=512, stride=128,
+    spk_args={"feat_dim": 80, "embed_dim": 192, "pooling_func": "ASTP"},
+    spk_model_freeze=True, use_spk_transform=False, joint_training=True,
+    multi_task=False, spk_feat=False,
 )
+_ps4_ckpt_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ps4_finetuned_urdu_v2_epoch6.pt")
+_ps4_state = torch.load(_ps4_ckpt_path, map_location="cpu")
+ps4_model.load_state_dict(_ps4_state, strict=False)
+ps4_model = ps4_model.to(DEVICE)
+ps4_model.eval()
+print("[startup] PS4 (fine-tuned, Urdu) target speaker extractor loaded")
 
+# --- ECAPA-TDNN: kept only for the independent confidence check ---
 speaker_encoder = EncoderClassifier.from_hparams(
     source="speechbrain/spkrec-ecapa-voxceleb",
     savedir="pretrained_models/spkrec-ecapa-voxceleb",
     run_opts={"device": DEVICE},
 )
 
+# --- Whisper: transcription, unchanged from v2 ---
 whisper_model = whisper.load_model("base", device=DEVICE)
 
 print("[startup] All models loaded. Ready.")
 
-TARGET_SR = 16000
 
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
 def _save_upload_as_wav(upload_bytes: bytes, original_filename: str) -> str:
-    """Convert whatever format was uploaded (m4a/ogg/wav/...) into a 16kHz
-    mono wav file on disk, and return its path."""
+    """Convert whatever format was uploaded into a 16kHz mono wav file."""
     suffix = Path(original_filename).suffix or ".m4a"
     raw_path = TMP_DIR / f"{uuid.uuid4().hex}{suffix}"
     with open(raw_path, "wb") as f:
@@ -84,25 +142,33 @@ def _save_upload_as_wav(upload_bytes: bytes, original_filename: str) -> str:
     return str(wav_path)
 
 
-def _embed(wav_path: str) -> np.ndarray:
-    """Turn a wav file into a voiceprint (a list of numbers representing
-    that voice's characteristics)."""
+def _load_tensor(wav_path: str) -> torch.Tensor:
+    """Load a 16kHz mono wav as a [1, T] float tensor, ready for PS4."""
     data, fs = sf.read(wav_path, dtype="float32", always_2d=False)
-    signal = torch.from_numpy(data).unsqueeze(0)  # shape: [1, num_samples]
+    signal = torch.from_numpy(data).unsqueeze(0)
     if fs != TARGET_SR:
         signal = torchaudio.functional.resample(signal, fs, TARGET_SR)
+    return signal
+
+
+def _embed(wav_path: str) -> np.ndarray:
+    """ECAPA-TDNN voiceprint — used only for the confidence check now."""
+    signal = _load_tensor(wav_path)
     with torch.no_grad():
         emb = speaker_encoder.encode_batch(signal.to(DEVICE))
     return emb.squeeze().detach().cpu().numpy()
 
 
 def _cosine(a: np.ndarray, b: np.ndarray) -> float:
-    """How similar two voiceprints are: 1.0 = identical voice, 0 = unrelated."""
     return float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-8))
 
+
+# ---------------------------------------------------------------------------
+# Routes
+# ---------------------------------------------------------------------------
 @app.get("/")
 def root():
-    return {"message": "VoiceExtract API v2 is running!", "device": DEVICE}
+    return {"message": "VoiceExtract API v3 (PS4) is running!", "device": DEVICE}
 
 
 @app.post("/enroll")
@@ -114,11 +180,15 @@ async def enroll_speaker(
     wav_path = _save_upload_as_wav(contents, audio.filename)
     embedding = _embed(wav_path)
 
-    enrolled_speakers[speaker_name] = {"embedding": embedding}
+    is_update = speaker_name in enrolled_speakers
+    enrolled_speakers[speaker_name] = {
+        "embedding": embedding,
+        "enroll_wav": wav_path,
+    }
 
     return JSONResponse({
         "status": "success",
-        "message": f"Speaker '{speaker_name}' enrolled successfully",
+        "message": f"Speaker '{speaker_name}' {'updated' if is_update else 'enrolled successfully'}",
         "speaker_id": speaker_name,
     })
 
@@ -140,50 +210,52 @@ async def extract_voice(
     info = sf.info(mixture_wav)
     duration_sec = info.frames / info.samplerate
 
-    # split the mixture into estimated separate voices
-    mix_data, mix_fs = sf.read(mixture_wav, dtype="float32", always_2d=False)
-    mix_tensor = torch.from_numpy(mix_data).unsqueeze(0)  # shape: [1, num_samples]
-    if mix_fs != TARGET_SR:
-        mix_tensor = torchaudio.functional.resample(mix_tensor, mix_fs, TARGET_SR)
+    enrolled = enrolled_speakers[speaker_name]
+    mixture_tensor = _load_tensor(mixture_wav).to(DEVICE)
+    enroll_tensor = _load_tensor(enrolled["enroll_wav"]).to(DEVICE)
+
+    # This is the actual target speaker extraction — one direct call,
+    # no separation into a fixed number of streams, no matching step.
     with torch.no_grad():
-        est_sources = separator.separate_batch(mix_tensor.to(DEVICE))  # shape [1, T, n_src] 
-    n_src = est_sources.shape[-1]
+        extracted_tensor, _ = ps4_model(mixture_tensor, enroll_tensor)
 
-    target_embedding = enrolled_speakers[speaker_name]["embedding"]
+    extracted_path = str(TMP_DIR / f"{uuid.uuid4().hex}_extracted.wav")
+    sf.write(extracted_path, extracted_tensor.squeeze(0).cpu().numpy(), TARGET_SR)
 
-    best_score, best_path = -1.0, None
-    candidate_paths = []
-    for i in range(n_src):
-        cand_path = str(TMP_DIR / f"{uuid.uuid4().hex}_src{i}.wav")
-        sf.write(cand_path, est_sources[:, :, i].squeeze().detach().cpu().numpy(), TARGET_SR)
-        candidate_paths.append(cand_path)
-        score = _cosine(_embed(cand_path), target_embedding)
-        if score > best_score:
-            best_score, best_path = score, cand_path
+    # Independent confidence check via the (separate, already-proven) ECAPA-TDNN model
+    extracted_embedding = _embed(extracted_path)
+    match_confidence = _cosine(extracted_embedding, enrolled["embedding"])
 
-    # transcribe the winning stream
-    ur_result = whisper_model.transcribe(best_path, language="ur", task="transcribe")
-    en_result = whisper_model.transcribe(best_path, language="ur", task="translate")
-
-    for p in candidate_paths:
-        if p != best_path:
-            Path(p).unlink(missing_ok=True)
+    # Transcribe the extracted result
+    ur_result = whisper_model.transcribe(extracted_path, language="ur", task="transcribe")
+    en_result = whisper_model.transcribe(extracted_path, language="ur", task="translate")
 
     return JSONResponse({
         "status": "success",
         "speaker": speaker_name,
         "transcript": ur_result.get("text", "").strip(),
         "transcript_en": en_result.get("text", "").strip(),
-        "speaker_match_confidence": round(best_score, 3),
-        "num_speakers_detected": n_src,
+        "speaker_match_confidence": round(match_confidence, 3),
         "language": "Urdu",
         "audio_duration": round(duration_sec, 2),
-        "model_note": "Pretrained English-trained separation model (interim integration, not yet fine-tuned on Urdu speech).",
+        "extracted_audio_filename": Path(extracted_path).name,
+        "enrollment_audio_filename": Path(enrolled["enroll_wav"]).name,
+        "model_note": "PS4 target speaker extraction, fine-tuned on synthetic Urdu mixtures "
+                       "(5,500 mixtures, 6 epochs).",
     })
+
 
 @app.get("/speakers")
 def get_speakers():
     return {"speakers": list(enrolled_speakers.keys())}
+
+
+@app.get("/audio/{filename}")
+def get_audio(filename: str):
+    file_path = TMP_DIR / filename
+    if not file_path.exists():
+        return JSONResponse({"status": "error", "message": "File not found"}, status_code=404)
+    return FileResponse(str(file_path), media_type="audio/wav")
 
 
 if __name__ == "__main__":
