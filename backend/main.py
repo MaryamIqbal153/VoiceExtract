@@ -25,6 +25,7 @@ does the extraction; ECAPA-TDNN independently verifies it.
 """
 
 import os
+import re
 import shutil
 import tempfile
 import uuid
@@ -74,8 +75,33 @@ app.add_middleware(
 TMP_DIR = Path(tempfile.gettempdir()) / "voiceextract"
 TMP_DIR.mkdir(exist_ok=True)
 
-# in-memory store: { speaker_name: {"embedding": np.ndarray, "enroll_wav": str} }
-enrolled_speakers = {}
+# ---------------------------------------------------------------------------
+# Persistent speaker storage: each speaker = <name>.wav + <name>.npy on disk
+# ---------------------------------------------------------------------------
+SPEAKER_DIR = Path(__file__).resolve().parent / "data" / "speakers"
+SPEAKER_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _safe_name(name: str) -> str:
+    """Keep only letters, digits, _ and - so the name is safe as a filename."""
+    return re.sub(r"[^a-zA-Z0-9_\-]", "_", name.strip())
+
+
+def _load_saved_speakers() -> dict:
+    """Rebuild the speaker list from disk each time the server starts."""
+    loaded = {}
+    for npy_file in SPEAKER_DIR.glob("*.npy"):
+        wav_file = SPEAKER_DIR / f"{npy_file.stem}.wav"
+        if wav_file.exists():
+            loaded[npy_file.stem] = {
+                "embedding": np.load(npy_file),
+                "enroll_wav": str(wav_file),
+            }
+    return loaded
+
+
+enrolled_speakers = _load_saved_speakers()
+print(f"[startup] Loaded {len(enrolled_speakers)} saved speaker(s) from disk")
 
 TARGET_SR = 16000
 
@@ -176,20 +202,32 @@ async def enroll_speaker(
     speaker_name: str = Form(...),
     audio: UploadFile = File(...),
 ):
-    contents = await audio.read()
-    wav_path = _save_upload_as_wav(contents, audio.filename)
-    embedding = _embed(wav_path)
+    safe = _safe_name(speaker_name)
+    if not safe:
+        return JSONResponse(
+            {"status": "error", "message": "Invalid speaker name"}, status_code=400
+        )
 
-    is_update = speaker_name in enrolled_speakers
-    enrolled_speakers[speaker_name] = {
+    contents = await audio.read()
+    tmp_wav = _save_upload_as_wav(contents, audio.filename)
+    embedding = _embed(tmp_wav)
+
+    # Save permanently: the audio as <name>.wav, the voiceprint as <name>.npy
+    final_wav = SPEAKER_DIR / f"{safe}.wav"
+    shutil.copyfile(tmp_wav, final_wav)
+    os.remove(tmp_wav)
+    np.save(SPEAKER_DIR / f"{safe}.npy", embedding)
+
+    is_update = safe in enrolled_speakers
+    enrolled_speakers[safe] = {
         "embedding": embedding,
-        "enroll_wav": wav_path,
+        "enroll_wav": str(final_wav),
     }
 
     return JSONResponse({
         "status": "success",
-        "message": f"Speaker '{speaker_name}' {'updated' if is_update else 'enrolled successfully'}",
-        "speaker_id": speaker_name,
+        "message": f"Speaker '{safe}' {'updated' if is_update else 'enrolled successfully'}",
+        "speaker_id": safe,
     })
 
 
@@ -252,10 +290,12 @@ def get_speakers():
 
 @app.get("/audio/{filename}")
 def get_audio(filename: str):
-    file_path = TMP_DIR / filename
-    if not file_path.exists():
-        return JSONResponse({"status": "error", "message": "File not found"}, status_code=404)
-    return FileResponse(str(file_path), media_type="audio/wav")
+    name = Path(filename).name   # blocks tricks like ../../
+    for folder in (TMP_DIR, SPEAKER_DIR):
+        candidate = folder / name
+        if candidate.is_file():
+            return FileResponse(str(candidate), media_type="audio/wav")
+    return JSONResponse({"status": "error", "message": "File not found"}, status_code=404)
 
 
 if __name__ == "__main__":
