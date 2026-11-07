@@ -65,13 +65,16 @@ class _ResultsScreenState extends State<ResultsScreen> {
 
   bool get _hasRealData => widget.transcriptUrdu != null && widget.transcriptUrdu!.isNotEmpty;
 
-  Future<void> _toggle(String id, Future<Source?> Function() buildSource) async {
+    Future<void> _toggle(String id, Future<Source?> Function() buildSource) async {
+    if (_loadingId) return; // ignore taps while audio is still loading
+
     if (_activeId == id) {
       await _player.stop();
-      setState(() => _activeId = null);
+      if (mounted) setState(() => _activeId = null);
       return;
     }
 
+    final somethingElsePlaying = _activeId != null;
     setState(() {
       _activeId = id;
       _loadingId = true;
@@ -80,22 +83,25 @@ class _ResultsScreenState extends State<ResultsScreen> {
     try {
       final source = await buildSource();
       if (source == null) {
-        setState(() {
-          _activeId = null;
-          _loadingId = false;
-        });
+        if (mounted) {
+          setState(() {
+            _activeId = null;
+            _loadingId = false;
+          });
+        }
         return;
       }
-      await _player.stop();
+      if (somethingElsePlaying) await _player.stop();
       await _player.play(source);
     } catch (e) {
       debugPrint('DEBUG: playback error for $id: $e');
-      if (mounted) {
+      final isAbort = e.toString().contains('AbortError');
+      if (mounted && !isAbort) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Could not play audio: $e'), backgroundColor: AppTheme.card),
         );
       }
-      setState(() => _activeId = null);
+      if (mounted) setState(() => _activeId = null);
     } finally {
       if (mounted) setState(() => _loadingId = false);
     }

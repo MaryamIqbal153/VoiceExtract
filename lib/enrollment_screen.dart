@@ -9,6 +9,7 @@ import 'extraction_screen.dart';
 import 'app_theme.dart';
 import 'api_config.dart';
 import 'dart:typed_data';
+import 'package:flutter/foundation.dart' show kIsWeb;
 
 class EnrollmentScreen extends StatefulWidget {
   const EnrollmentScreen({super.key});
@@ -78,35 +79,70 @@ Future<void> _checkExistingSpeakers() async {
   }
 
   Future<void> _startRecording() async {
-    final micOk = await Permission.microphone.request();
-    if (!micOk.isGranted) {
-      setState(() => _statusMessage = 'Microphone permission denied');
-      return;
+    String path = '';
+
+    if (kIsWeb) {
+      // Browser asks the user for mic permission itself.
+      final ok = await _recorder.hasPermission();
+      if (!ok) {
+        setState(() => _statusMessage =
+            'Microphone permission denied — allow it in the browser address bar');
+        return;
+      }
+    } else {
+      final micOk = await Permission.microphone.request();
+      if (!micOk.isGranted) {
+        setState(() => _statusMessage = 'Microphone permission denied');
+        return;
+      }
+      final dir = await getTemporaryDirectory();
+      path = '${dir.path}/voice_sample.m4a';
     }
-    final dir  = await getTemporaryDirectory();
-    final path = '${dir.path}/voice_sample.m4a';
+
     await _recorder.start(
-      const RecordConfig(encoder: AudioEncoder.aacLc),
+      RecordConfig(encoder: kIsWeb ? AudioEncoder.wav : AudioEncoder.aacLc),
       path: path,
     );
+
     setState(() {
-      _isRecording      = true;
-      _recordedFilePath = path;
-      _recordedFileBytes  = null;   // clear any previously uploaded file's bytes
-      _recordedFileName   = null;
-      _uploadSuccess    = false;
-      _statusMessage    = 'Recording… speak clearly for 5–10 seconds';
-      // A live recording has no filename to suggest a name from — leave
-      // whatever the user already typed (or empty) so they can name it
-      // themselves once recording stops.
+      _isRecording       = true;
+      _recordedFilePath  = path.isEmpty ? null : path;
+      _recordedFileBytes = null;   // clear any previously uploaded file's bytes
+      _recordedFileName  = null;
+      _uploadSuccess     = false;
+      _statusMessage     = 'Recording… speak clearly for 5–10 seconds';
     });
   }
 
   Future<void> _stopRecording() async {
-    await _recorder.stop();
+    final stoppedPath = await _recorder.stop();
+
+    Uint8List? webBytes;
+    if (kIsWeb && stoppedPath != null) {
+      try {
+        // On web, stoppedPath is a blob URL. Download it into bytes.
+        final res = await http.get(Uri.parse(stoppedPath));
+        if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
+          webBytes = res.bodyBytes;
+        }
+      } catch (e) {
+        debugPrint('DEBUG: could not read web recording: $e');
+      }
+    }
+
+    if (!mounted) return;
     setState(() {
-      _isRecording   = false;
-      _statusMessage = 'Recording saved! Enter a name below, then tap Enroll.';
+      _isRecording = false;
+      if (kIsWeb) {
+        _recordedFileBytes = webBytes;
+        _recordedFileName  = webBytes != null ? 'voice_sample.wav' : null;
+        _recordedFilePath  = webBytes != null ? stoppedPath : null;
+        _statusMessage = webBytes != null
+            ? 'Recording saved! Enter a name below, then tap Enroll.'
+            : 'Recording failed on this browser — please try again';
+      } else {
+        _statusMessage = 'Recording saved! Enter a name below, then tap Enroll.';
+      }
     });
   }
 
