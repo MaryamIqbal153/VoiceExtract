@@ -127,14 +127,45 @@ _cleanup_tmp()
 # ---------------------------------------------------------------------------
 print("[startup] Loading models...")
 
-from speechbrain.inference.speaker import EncoderClassifier
-import whisper
-
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from inference import BSRNN  # PS4 model code, must sit next to main.py
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 print(f"[startup] Using device: {DEVICE}")
+
+import whisper
+
+# --- Whisper: speech to text -------------------------------------------------
+# IMPORTANT: this block must stay BEFORE the speechbrain import below.
+# SpeechBrain registers "lazy" modules (e.g. k2_fsa) that break when the
+# transformers library scans the loaded modules during its own import.
+#
+# Default: our fine-tuned Urdu whisper-small (backend/models/whisper_urdu_best).
+# To force the original base model, start the server with:  set WHISPER_MODEL=base
+WHISPER_DIR = Path(__file__).resolve().parent / "models" / "whisper_urdu_best"
+whisper_mode = "base"
+hf_processor = None
+hf_whisper = None
+_base_whisper = None
+
+if os.environ.get("WHISPER_MODEL", "finetuned").lower() == "finetuned" and WHISPER_DIR.is_dir():
+    try:
+        import transformers
+        from transformers import WhisperProcessor, WhisperForConditionalGeneration
+        transformers.logging.set_verbosity_error()
+        hf_processor = WhisperProcessor.from_pretrained(str(WHISPER_DIR))
+        hf_whisper = WhisperForConditionalGeneration.from_pretrained(str(WHISPER_DIR)).to(DEVICE).eval()
+        hf_whisper.config.use_cache = True
+        whisper_mode = "finetuned"
+    except Exception as e:
+        print(f"[startup] WARNING: could not load the fine-tuned Whisper ({e}); using whisper base instead")
+
+if whisper_mode == "base":
+    _base_whisper = whisper.load_model("base", device=DEVICE)
+print(f"[startup] Whisper mode: {whisper_mode}")
+
+# --- Everything below may import speechbrain ---
+from speechbrain.inference.speaker import EncoderClassifier
+from inference import BSRNN  # PS4 model code, must sit next to main.py
 
 ps4_model = BSRNN(
     feat_type="consistent", feature_dim=128, num_repeat=6, spk_emb_dim=192,
@@ -156,8 +187,6 @@ speaker_encoder = EncoderClassifier.from_hparams(
     savedir="pretrained_models/spkrec-ecapa-voxceleb",
     run_opts={"device": DEVICE},
 )
-
-whisper_model = whisper.load_model("base", device=DEVICE)
 
 print("[startup] All models loaded. Ready.")
 
@@ -212,6 +241,44 @@ def _embed(wav_path: str) -> np.ndarray:
 
 def _cosine(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-8))
+
+
+def _get_base_whisper():
+    """The original whisper-base, loaded only when it is really needed (e.g. translation)."""
+    global _base_whisper
+    if _base_whisper is None:
+        _base_whisper = whisper.load_model("base", device=DEVICE)
+    return _base_whisper
+
+
+def _transcribe_hf(wav_path: str, language: str) -> str:
+    """Transcribe with the fine-tuned model. Long audio is cut into 28 s windows."""
+    audio, _ = sf.read(wav_path, dtype="float32", always_2d=False)
+    if audio.ndim > 1:
+        audio = audio.mean(axis=1)
+    window = 28 * TARGET_SR
+    pieces = []
+    for start in range(0, len(audio), window):
+        part = audio[start:start + window]
+        if len(part) < TARGET_SR // 4:      # ignore a tiny leftover
+            continue
+        feats = hf_processor.feature_extractor(
+            part, sampling_rate=TARGET_SR, return_tensors="pt"
+        ).input_features.to(DEVICE)
+        with torch.no_grad():
+            ids = hf_whisper.generate(
+                input_features=feats, language=language, task="transcribe",
+                max_new_tokens=200, use_cache=True,
+            )
+        pieces.append(hf_processor.batch_decode(ids, skip_special_tokens=True)[0].strip())
+    return " ".join(p for p in pieces if p)
+
+
+def _transcribe(wav_path: str, language: str, task: str) -> str:
+    # The fine-tuned model only knows Urdu transcription, so translation uses whisper-base.
+    if task == "transcribe" and whisper_mode == "finetuned":
+        return _transcribe_hf(wav_path, language)
+    return _get_base_whisper().transcribe(wav_path, language=language, task=task).get("text", "").strip()
 
 
 # ---------------------------------------------------------------------------
@@ -287,13 +354,9 @@ def _run_pipeline(mixture_wav, enrolled, transcribe=True, translate=False, langu
         confidence = _cosine(_embed(extracted_path), enrolled["embedding"])
 
         if transcribe:
-            text = whisper_model.transcribe(
-                extracted_path, language=language, task="transcribe"
-            ).get("text", "").strip()
+            text = _transcribe(extracted_path, language, "transcribe")
             if translate:
-                text_en = whisper_model.transcribe(
-                    extracted_path, language=language, task="translate"
-                ).get("text", "").strip()
+                text_en = _transcribe(extracted_path, language, "translate")
 
     return {
         "extracted_path": extracted_path,
@@ -420,6 +483,7 @@ def v1_transcribe(
         "audio_duration": result["duration"],
         "processing_seconds": result["seconds"],
         "language": language,
+        "asr_model": whisper_mode,
     }
 
 
@@ -428,7 +492,7 @@ def v1_transcribe(
 # ===========================================================================
 @app.get("/", tags=["legacy"])
 def root():
-    return {"message": "VoiceExtract API v4 is running!", "device": DEVICE, "docs": "/docs"}
+    return {"message": "VoiceExtract API v4 is running!", "device": DEVICE, "asr_model": whisper_mode, "docs": "/docs"}
 
 
 @app.post("/enroll", tags=["legacy"])
@@ -465,6 +529,7 @@ def extract_voice(speaker_name: str = Form(...), audio: UploadFile = File(...)):
         "language": "Urdu",
         "audio_duration": result["duration"],
         "processing_seconds": result["seconds"],
+        "asr_model": whisper_mode,
         "extracted_audio_filename": Path(result["extracted_path"]).name,
         "enrollment_audio_filename": Path(enrolled["enroll_wav"]).name,
         "model_note": "PS4 target speaker extraction, fine-tuned on synthetic Urdu mixtures.",
