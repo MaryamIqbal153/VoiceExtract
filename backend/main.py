@@ -1,33 +1,27 @@
 """
-VoiceExtract Backend — v3 (Target Speaker Extraction with PS4)
-----------------------------------------------------------------
-This replaces the v2 pipeline (blind SepFormer separation + post-hoc
-speaker matching) with a real target speaker extraction (TSE) model: PS4
-(BSRNN separator + ECAPA-TDNN speaker encoder), fine-tuned on synthetic
-Urdu mixtures.
+VoiceExtract Backend — v4 (PS4 target speaker extraction + REST API service)
+-----------------------------------------------------------------------------
+What is new in v4 compared with v3:
+  * /v1 routes: a clean, documented API that other apps can call
+  * API keys (X-API-Key header); every key owns its own private speakers
+  * Persistent speakers on disk (data/speakers/...)
+  * Model lock + threadpool: two requests can no longer crash the models
+  * Translation is OPTIONAL (?translate=true) because it is a full 2nd Whisper pass
+  * Temp files are cleaned up automatically
+  * Old routes (/enroll, /extract, /speakers, /audio) still work, so the
+    Flutter app from the 60% milestone keeps working unchanged.
 
-WHY THIS IS DIFFERENT FROM v2:
-  v2 split every mixture into a FIXED number of streams (2) and picked
-  whichever one matched the enrolled speaker. That only works for exactly
-  2 speakers, which was never the right fit for "extract one voice from a
-  crowded place."
-  PS4 takes the mixture AND the enrolled speaker's voice together, and
-  outputs directly the one target voice — it never needs to know or count
-  how many other people are in the mixture. This is the architecturally
-  correct approach the project's original proposal called for.
-
-CONFIDENCE SCORE: PS4's own internal speaker encoder isn't easily reused
-standalone from outside the model, so we keep the existing, already-proven
-SpeechBrain ECAPA-TDNN model purely as an independent quality check: after
-PS4 extracts a voice, we embed both the enrollment sample and the
-extracted result with ECAPA-TDNN and report their cosine similarity. PS4
-does the extraction; ECAPA-TDNN independently verifies it.
+Open http://localhost:8000/docs for the automatic API documentation.
 """
 
 import os
 import re
+import sys
+import time
+import json
 import shutil
 import tempfile
+import threading
 import uuid
 from pathlib import Path
 
@@ -35,13 +29,15 @@ import numpy as np
 import soundfile as sf
 import torch
 import torchaudio
-from fastapi import FastAPI, File, UploadFile, Form
+from fastapi import FastAPI, File, UploadFile, Form, Query, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
-from fastapi.responses import FileResponse
+from fastapi.responses import JSONResponse, FileResponse
+from fastapi.security import APIKeyHeader
+from starlette.background import BackgroundTask
+
 
 # ---------------------------------------------------------------------------
-# 0. ffmpeg setup (unchanged from v2)
+# 0. ffmpeg setup
 # ---------------------------------------------------------------------------
 def _ensure_ffmpeg_on_path():
     try:
@@ -62,7 +58,15 @@ _ensure_ffmpeg_on_path()
 
 from pydub import AudioSegment  # noqa: E402
 
-app = FastAPI(title="VoiceExtract API v3 (PS4 Target Speaker Extraction)")
+app = FastAPI(
+    title="VoiceExtract API v4",
+    description=(
+        "Target speaker extraction as a service. Enroll a voice once, then send "
+        "noisy audio and get back only that person's speech (as audio or as text).\n\n"
+        "Click **Authorize** and paste your API key to try the /v1 endpoints."
+    ),
+    version="4.0",
+)
 
 # CORS — needed so the Flutter web build (Chrome) can reach this backend.
 app.add_middleware(
@@ -70,16 +74,27 @@ app.add_middleware(
     allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Match-Confidence", "X-Processing-Seconds"],
 )
 
+# ---------------------------------------------------------------------------
+# Folders and settings
+# ---------------------------------------------------------------------------
 TMP_DIR = Path(tempfile.gettempdir()) / "voiceextract"
 TMP_DIR.mkdir(exist_ok=True)
 
-# ---------------------------------------------------------------------------
-# Persistent speaker storage: each speaker = <name>.wav + <name>.npy on disk
-# ---------------------------------------------------------------------------
-SPEAKER_DIR = Path(__file__).resolve().parent / "data" / "speakers"
+DATA_DIR = Path(__file__).resolve().parent / "data"
+SPEAKER_DIR = DATA_DIR / "speakers"          # legacy (Flutter app) speakers live here
+USERS_DIR = SPEAKER_DIR / "users"            # one sub-folder per API-key owner
+KEYS_FILE = DATA_DIR / "api_keys.json"       # {"vx_key...": "owner_name"}
 SPEAKER_DIR.mkdir(parents=True, exist_ok=True)
+USERS_DIR.mkdir(parents=True, exist_ok=True)
+
+TARGET_SR = 16000
+MAX_UPLOAD_MB = 25
+
+# Only one request may use the models at a time (they are not thread-safe).
+MODEL_LOCK = threading.Lock()
 
 
 def _safe_name(name: str) -> str:
@@ -87,23 +102,25 @@ def _safe_name(name: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_\-]", "_", name.strip())
 
 
-def _load_saved_speakers() -> dict:
-    """Rebuild the speaker list from disk each time the server starts."""
-    loaded = {}
-    for npy_file in SPEAKER_DIR.glob("*.npy"):
-        wav_file = SPEAKER_DIR / f"{npy_file.stem}.wav"
-        if wav_file.exists():
-            loaded[npy_file.stem] = {
-                "embedding": np.load(npy_file),
-                "enroll_wav": str(wav_file),
-            }
-    return loaded
+def _rm(path):
+    try:
+        Path(path).unlink(missing_ok=True)
+    except Exception:
+        pass
 
 
-enrolled_speakers = _load_saved_speakers()
-print(f"[startup] Loaded {len(enrolled_speakers)} saved speaker(s) from disk")
+def _cleanup_tmp(max_age_seconds: int = 3600):
+    """Delete temp files older than max_age_seconds."""
+    now = time.time()
+    for p in TMP_DIR.glob("*"):
+        try:
+            if p.is_file() and now - p.stat().st_mtime > max_age_seconds:
+                p.unlink()
+        except Exception:
+            pass
 
-TARGET_SR = 16000
+
+_cleanup_tmp()
 
 # ---------------------------------------------------------------------------
 # 1. Load models
@@ -112,15 +129,13 @@ print("[startup] Loading models...")
 
 from speechbrain.inference.speaker import EncoderClassifier
 import whisper
-import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from inference import BSRNN  # this is the PS4 model code, must sit next to main.py
+from inference import BSRNN  # PS4 model code, must sit next to main.py
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 print(f"[startup] Using device: {DEVICE}")
 
-# --- PS4: the actual target speaker extractor ---
 ps4_model = BSRNN(
     feat_type="consistent", feature_dim=128, num_repeat=6, spk_emb_dim=192,
     spk_fuse_type="multiply", multi_fuse=False, spk_model="ECAPA_TDNN_GLOB_c512",
@@ -136,40 +151,50 @@ ps4_model = ps4_model.to(DEVICE)
 ps4_model.eval()
 print("[startup] PS4 (fine-tuned, Urdu) target speaker extractor loaded")
 
-# --- ECAPA-TDNN: kept only for the independent confidence check ---
 speaker_encoder = EncoderClassifier.from_hparams(
     source="speechbrain/spkrec-ecapa-voxceleb",
     savedir="pretrained_models/spkrec-ecapa-voxceleb",
     run_opts={"device": DEVICE},
 )
 
-# --- Whisper: transcription, unchanged from v2 ---
 whisper_model = whisper.load_model("base", device=DEVICE)
 
 print("[startup] All models loaded. Ready.")
 
 
 # ---------------------------------------------------------------------------
-# Helpers
+# Audio helpers
 # ---------------------------------------------------------------------------
 def _save_upload_as_wav(upload_bytes: bytes, original_filename: str) -> str:
     """Convert whatever format was uploaded into a 16kHz mono wav file."""
-    suffix = Path(original_filename).suffix or ".m4a"
+    suffix = Path(original_filename or "").suffix or ".m4a"
     raw_path = TMP_DIR / f"{uuid.uuid4().hex}{suffix}"
     with open(raw_path, "wb") as f:
         f.write(upload_bytes)
-
     wav_path = TMP_DIR / f"{uuid.uuid4().hex}.wav"
-    audio = AudioSegment.from_file(raw_path)
-    audio = audio.set_frame_rate(TARGET_SR).set_channels(1)
-    audio.export(wav_path, format="wav")
-
-    raw_path.unlink(missing_ok=True)
+    try:
+        audio = AudioSegment.from_file(raw_path)
+        audio = audio.set_frame_rate(TARGET_SR).set_channels(1)
+        audio.export(wav_path, format="wav")
+    finally:
+        raw_path.unlink(missing_ok=True)
     return str(wav_path)
 
 
+def _upload_to_wav(upload: UploadFile) -> str:
+    """Read an uploaded file, validate it, and convert it to a 16kHz mono wav."""
+    contents = upload.file.read()
+    if not contents:
+        raise HTTPException(status_code=400, detail="Uploaded audio file is empty")
+    if len(contents) > MAX_UPLOAD_MB * 1024 * 1024:
+        raise HTTPException(status_code=413, detail=f"File too large (max {MAX_UPLOAD_MB} MB)")
+    try:
+        return _save_upload_as_wav(contents, upload.filename)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Could not decode the audio file")
+
+
 def _load_tensor(wav_path: str) -> torch.Tensor:
-    """Load a 16kHz mono wav as a [1, T] float tensor, ready for PS4."""
     data, fs = sf.read(wav_path, dtype="float32", always_2d=False)
     signal = torch.from_numpy(data).unsqueeze(0)
     if fs != TARGET_SR:
@@ -178,7 +203,7 @@ def _load_tensor(wav_path: str) -> torch.Tensor:
 
 
 def _embed(wav_path: str) -> np.ndarray:
-    """ECAPA-TDNN voiceprint — used only for the confidence check now."""
+    """ECAPA-TDNN voiceprint. Caller must hold MODEL_LOCK."""
     signal = _load_tensor(wav_path)
     with torch.no_grad():
         emb = speaker_encoder.encode_batch(signal.to(DEVICE))
@@ -190,40 +215,220 @@ def _cosine(a: np.ndarray, b: np.ndarray) -> float:
 
 
 # ---------------------------------------------------------------------------
-# Routes
+# Speaker storage (works on any folder, so each API-key owner gets their own)
 # ---------------------------------------------------------------------------
-@app.get("/")
-def root():
-    return {"message": "VoiceExtract API v3 (PS4) is running!", "device": DEVICE}
+def _list_speakers(folder: Path) -> list:
+    return sorted(
+        p.stem for p in folder.glob("*.npy") if (folder / f"{p.stem}.wav").exists()
+    )
 
 
-@app.post("/enroll")
-async def enroll_speaker(
-    speaker_name: str = Form(...),
-    audio: UploadFile = File(...),
-):
-    safe = _safe_name(speaker_name)
+def _get_speaker(folder: Path, name: str):
+    safe = _safe_name(name)
+    npy, wav = folder / f"{safe}.npy", folder / f"{safe}.wav"
+    if safe and npy.exists() and wav.exists():
+        return {"embedding": np.load(npy), "enroll_wav": str(wav)}
+    return None
+
+
+def _save_speaker(folder: Path, name: str, upload: UploadFile):
+    """Enroll (or overwrite) a speaker. Returns (safe_name, was_update)."""
+    safe = _safe_name(name)
     if not safe:
-        return JSONResponse(
-            {"status": "error", "message": "Invalid speaker name"}, status_code=400
-        )
+        raise HTTPException(status_code=400, detail="Invalid speaker name")
+    tmp_wav = _upload_to_wav(upload)
+    try:
+        with MODEL_LOCK:
+            embedding = _embed(tmp_wav)
+        is_update = (folder / f"{safe}.npy").exists()
+        shutil.copyfile(tmp_wav, folder / f"{safe}.wav")
+        np.save(folder / f"{safe}.npy", embedding)
+    finally:
+        _rm(tmp_wav)
+    return safe, is_update
 
-    contents = await audio.read()
-    tmp_wav = _save_upload_as_wav(contents, audio.filename)
-    embedding = _embed(tmp_wav)
 
-    # Save permanently: the audio as <name>.wav, the voiceprint as <name>.npy
-    final_wav = SPEAKER_DIR / f"{safe}.wav"
-    shutil.copyfile(tmp_wav, final_wav)
-    os.remove(tmp_wav)
-    np.save(SPEAKER_DIR / f"{safe}.npy", embedding)
+def _delete_speaker(folder: Path, name: str) -> bool:
+    safe = _safe_name(name)
+    npy, wav = folder / f"{safe}.npy", folder / f"{safe}.wav"
+    existed = npy.exists() or wav.exists()
+    _rm(npy)
+    _rm(wav)
+    return existed
 
-    is_update = safe in enrolled_speakers
-    enrolled_speakers[safe] = {
-        "embedding": embedding,
-        "enroll_wav": str(final_wav),
+
+print(f"[startup] {len(_list_speakers(SPEAKER_DIR))} legacy speaker(s) found on disk")
+
+
+# ---------------------------------------------------------------------------
+# The core pipeline: extract -> verify -> (optionally) transcribe
+# ---------------------------------------------------------------------------
+def _run_pipeline(mixture_wav, enrolled, transcribe=True, translate=False, language="ur"):
+    started = time.perf_counter()
+    info = sf.info(mixture_wav)
+    duration_sec = info.frames / info.samplerate
+
+    mixture_tensor = _load_tensor(mixture_wav).to(DEVICE)
+    enroll_tensor = _load_tensor(enrolled["enroll_wav"]).to(DEVICE)
+    extracted_path = str(TMP_DIR / f"{uuid.uuid4().hex}_extracted.wav")
+    text, text_en = None, None
+
+    with MODEL_LOCK:
+        with torch.no_grad():
+            extracted_tensor, _ = ps4_model(mixture_tensor, enroll_tensor)
+        sf.write(extracted_path, extracted_tensor.squeeze(0).cpu().numpy(), TARGET_SR)
+
+        # Independent confidence check (ECAPA-TDNN)
+        confidence = _cosine(_embed(extracted_path), enrolled["embedding"])
+
+        if transcribe:
+            text = whisper_model.transcribe(
+                extracted_path, language=language, task="transcribe"
+            ).get("text", "").strip()
+            if translate:
+                text_en = whisper_model.transcribe(
+                    extracted_path, language=language, task="translate"
+                ).get("text", "").strip()
+
+    return {
+        "extracted_path": extracted_path,
+        "confidence": round(confidence, 3),
+        "duration": round(duration_sec, 2),
+        "text": text,
+        "text_en": text_en,
+        "seconds": round(time.perf_counter() - started, 2),
     }
 
+
+# ---------------------------------------------------------------------------
+# API keys
+# ---------------------------------------------------------------------------
+api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+
+
+def _load_keys() -> dict:
+    if KEYS_FILE.exists():
+        try:
+            return json.loads(KEYS_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+    return {}
+
+
+def require_api_key(key: str = Depends(api_key_header)) -> str:
+    """Returns the owner name for a valid key, otherwise answers 401."""
+    owner = _load_keys().get(key) if key else None
+    if not owner:
+        raise HTTPException(status_code=401, detail="Missing or invalid API key")
+    return owner
+
+
+def _owner_dir(owner: str) -> Path:
+    d = USERS_DIR / _safe_name(owner)
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+# ===========================================================================
+# NEW: /v1 API (needs an API key)
+# ===========================================================================
+@app.get("/v1/me", tags=["v1"], summary="Check that your API key works")
+def v1_me(owner: str = Depends(require_api_key)):
+    return {"owner": owner, "speakers": _list_speakers(_owner_dir(owner)), "device": DEVICE}
+
+
+@app.post("/v1/speakers", tags=["v1"], summary="Enroll (or overwrite) a speaker")
+def v1_enroll(
+    speaker_name: str = Form(...),
+    audio: UploadFile = File(...),
+    owner: str = Depends(require_api_key),
+):
+    safe, is_update = _save_speaker(_owner_dir(owner), speaker_name, audio)
+    return {
+        "status": "success",
+        "speaker_id": safe,
+        "message": f"Speaker '{safe}' {'updated' if is_update else 'enrolled'}",
+    }
+
+
+@app.get("/v1/speakers", tags=["v1"], summary="List your enrolled speakers")
+def v1_list(owner: str = Depends(require_api_key)):
+    return {"speakers": _list_speakers(_owner_dir(owner))}
+
+
+@app.delete("/v1/speakers/{speaker_name}", tags=["v1"], summary="Delete a speaker and their voice data")
+def v1_delete(speaker_name: str, owner: str = Depends(require_api_key)):
+    if not _delete_speaker(_owner_dir(owner), speaker_name):
+        raise HTTPException(status_code=404, detail="Speaker not found")
+    return {"status": "deleted", "speaker_id": _safe_name(speaker_name)}
+
+
+@app.post("/v1/extract", tags=["v1"], summary="Return only the target speaker's voice as a wav file")
+def v1_extract(
+    speaker_name: str = Form(...),
+    audio: UploadFile = File(...),
+    owner: str = Depends(require_api_key),
+):
+    enrolled = _get_speaker(_owner_dir(owner), speaker_name)
+    if enrolled is None:
+        raise HTTPException(status_code=404, detail=f"Speaker '{speaker_name}' is not enrolled")
+    mixture_wav = _upload_to_wav(audio)
+    try:
+        result = _run_pipeline(mixture_wav, enrolled, transcribe=False)
+    finally:
+        _rm(mixture_wav)
+    return FileResponse(
+        result["extracted_path"],
+        media_type="audio/wav",
+        filename="extracted.wav",
+        headers={
+            "X-Match-Confidence": str(result["confidence"]),
+            "X-Processing-Seconds": str(result["seconds"]),
+        },
+        background=BackgroundTask(_rm, result["extracted_path"]),
+    )
+
+
+@app.post("/v1/transcribe", tags=["v1"], summary="Extract the target speaker and return their speech as text")
+def v1_transcribe(
+    speaker_name: str = Form(...),
+    audio: UploadFile = File(...),
+    translate: bool = Query(False, description="Also return an English translation (slower)"),
+    language: str = Query("ur", description="Spoken language code, e.g. ur, en"),
+    owner: str = Depends(require_api_key),
+):
+    enrolled = _get_speaker(_owner_dir(owner), speaker_name)
+    if enrolled is None:
+        raise HTTPException(status_code=404, detail=f"Speaker '{speaker_name}' is not enrolled")
+    mixture_wav = _upload_to_wav(audio)
+    try:
+        result = _run_pipeline(mixture_wav, enrolled, transcribe=True, translate=translate, language=language)
+    finally:
+        _rm(mixture_wav)
+    _rm(result["extracted_path"])
+    return {
+        "status": "success",
+        "speaker": _safe_name(speaker_name),
+        "text": result["text"],
+        "text_en": result["text_en"],
+        "speaker_match_confidence": result["confidence"],
+        "audio_duration": result["duration"],
+        "processing_seconds": result["seconds"],
+        "language": language,
+    }
+
+
+# ===========================================================================
+# OLD routes: used by the Flutter app (no API key, same responses as v3)
+# ===========================================================================
+@app.get("/", tags=["legacy"])
+def root():
+    return {"message": "VoiceExtract API v4 is running!", "device": DEVICE, "docs": "/docs"}
+
+
+@app.post("/enroll", tags=["legacy"])
+def enroll_speaker(speaker_name: str = Form(...), audio: UploadFile = File(...)):
+    safe, is_update = _save_speaker(SPEAKER_DIR, speaker_name, audio)
     return JSONResponse({
         "status": "success",
         "message": f"Speaker '{safe}' {'updated' if is_update else 'enrolled successfully'}",
@@ -231,64 +436,42 @@ async def enroll_speaker(
     })
 
 
-@app.post("/extract")
-async def extract_voice(
-    speaker_name: str = Form(...),
-    audio: UploadFile = File(...),
-):
-    if speaker_name not in enrolled_speakers:
+@app.post("/extract", tags=["legacy"])
+def extract_voice(speaker_name: str = Form(...), audio: UploadFile = File(...)):
+    enrolled = _get_speaker(SPEAKER_DIR, speaker_name)
+    if enrolled is None:
         return JSONResponse(
             {"status": "error", "message": f"Speaker '{speaker_name}' is not enrolled"},
             status_code=400,
         )
-
-    contents = await audio.read()
-    mixture_wav = _save_upload_as_wav(contents, audio.filename)
-
-    info = sf.info(mixture_wav)
-    duration_sec = info.frames / info.samplerate
-
-    enrolled = enrolled_speakers[speaker_name]
-    mixture_tensor = _load_tensor(mixture_wav).to(DEVICE)
-    enroll_tensor = _load_tensor(enrolled["enroll_wav"]).to(DEVICE)
-
-    # This is the actual target speaker extraction — one direct call,
-    # no separation into a fixed number of streams, no matching step.
-    with torch.no_grad():
-        extracted_tensor, _ = ps4_model(mixture_tensor, enroll_tensor)
-
-    extracted_path = str(TMP_DIR / f"{uuid.uuid4().hex}_extracted.wav")
-    sf.write(extracted_path, extracted_tensor.squeeze(0).cpu().numpy(), TARGET_SR)
-
-    # Independent confidence check via the (separate, already-proven) ECAPA-TDNN model
-    extracted_embedding = _embed(extracted_path)
-    match_confidence = _cosine(extracted_embedding, enrolled["embedding"])
-
-    # Transcribe the extracted result
-    ur_result = whisper_model.transcribe(extracted_path, language="ur", task="transcribe")
-    en_result = whisper_model.transcribe(extracted_path, language="ur", task="translate")
+    _cleanup_tmp()
+    mixture_wav = _upload_to_wav(audio)
+    try:
+        result = _run_pipeline(mixture_wav, enrolled, transcribe=True, translate=True)
+    finally:
+        _rm(mixture_wav)
 
     return JSONResponse({
         "status": "success",
         "speaker": speaker_name,
-        "transcript": ur_result.get("text", "").strip(),
-        "transcript_en": en_result.get("text", "").strip(),
-        "speaker_match_confidence": round(match_confidence, 3),
+        "transcript": result["text"],
+        "transcript_en": result["text_en"],
+        "speaker_match_confidence": result["confidence"],
         "language": "Urdu",
-        "audio_duration": round(duration_sec, 2),
-        "extracted_audio_filename": Path(extracted_path).name,
+        "audio_duration": result["duration"],
+        "processing_seconds": result["seconds"],
+        "extracted_audio_filename": Path(result["extracted_path"]).name,
         "enrollment_audio_filename": Path(enrolled["enroll_wav"]).name,
-        "model_note": "PS4 target speaker extraction, fine-tuned on synthetic Urdu mixtures "
-                       "(5,500 mixtures, 6 epochs).",
+        "model_note": "PS4 target speaker extraction, fine-tuned on synthetic Urdu mixtures.",
     })
 
 
-@app.get("/speakers")
+@app.get("/speakers", tags=["legacy"])
 def get_speakers():
-    return {"speakers": list(enrolled_speakers.keys())}
+    return {"speakers": _list_speakers(SPEAKER_DIR)}
 
 
-@app.get("/audio/{filename}")
+@app.get("/audio/{filename}", tags=["legacy"])
 def get_audio(filename: str):
     name = Path(filename).name   # blocks tricks like ../../
     for folder in (TMP_DIR, SPEAKER_DIR):
