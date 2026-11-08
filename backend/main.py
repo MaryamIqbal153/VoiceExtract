@@ -269,6 +269,11 @@ def _run_pipeline(mixture_wav, enrolled, transcribe=True, translate=False, langu
     duration_sec = info.frames / info.samplerate
 
     mixture_tensor = _load_tensor(mixture_wav).to(DEVICE)
+    # Training mixtures were peak-normalised to 0.9. Very quiet (or very loud)
+    # recordings, e.g. from a laptop mic, confuse the model, so match that level.
+    peak = mixture_tensor.abs().max()
+    if peak > 1e-4:
+        mixture_tensor = mixture_tensor / peak * 0.9
     enroll_tensor = _load_tensor(enrolled["enroll_wav"]).to(DEVICE)
     extracted_path = str(TMP_DIR / f"{uuid.uuid4().hex}_extracted.wav")
     text, text_en = None, None

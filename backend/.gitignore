@@ -8,3 +8,4 @@ flutter_log.txt
 *.pt
 *.zip
 data/
+models/
