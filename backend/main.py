@@ -144,7 +144,7 @@ ps4_model = BSRNN(
     spk_model_freeze=True, use_spk_transform=False, joint_training=True,
     multi_task=False, spk_feat=False,
 )
-_ps4_ckpt_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ps4_finetuned_urdu_v2_epoch6.pt")
+_ps4_ckpt_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ps4_finetuned_urdu_v3_epoch3.pt")
 _ps4_state = torch.load(_ps4_ckpt_path, map_location="cpu")
 ps4_model.load_state_dict(_ps4_state, strict=False)
 ps4_model = ps4_model.to(DEVICE)
