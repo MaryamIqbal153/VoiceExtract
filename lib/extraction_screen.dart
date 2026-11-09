@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:file_picker/file_picker.dart';
 import 'dart:convert';
 import 'package:flutter/material.dart';
@@ -24,10 +25,20 @@ class _ExtractionScreenState extends State<ExtractionScreen> {
   bool _isExtracting = false;
   Uint8List? _audioFileBytes;
 
+  // Drives the progress panel: counts the seconds since Extract was tapped.
+  Timer? _timer;
+  int _elapsedSeconds = 0;
+
   @override
   void initState() {
     super.initState();
     _loadSpeakers();
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
   }
 
   Future<void> _loadSpeakers() async {
@@ -50,7 +61,62 @@ class _ExtractionScreenState extends State<ExtractionScreen> {
     }
   }
 
+  /// Asks for confirmation, then permanently deletes the selected speaker
+  /// (voice sample + voiceprint) on the server and refreshes the list.
+  Future<void> _deleteSelectedSpeaker() async {
+    final name = _selectedSpeaker;
+    if (name == null) return;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Delete speaker?'),
+        content: Text(
+          'Delete "$name"? Their voice sample and voiceprint will be '
+          'permanently removed from the server. This cannot be undone.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            style: TextButton.styleFrom(foregroundColor: AppTheme.error),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    try {
+      final response = await http
+          .delete(Uri.parse('${ApiConfig.baseUrl}/speakers/${Uri.encodeComponent(name)}'))
+          .timeout(const Duration(seconds: 10));
+      if (!mounted) return;
+
+      if (response.statusCode == 200) {
+        setState(() {
+          _speakers.remove(name);
+          _selectedSpeaker = null;
+        });
+        _showSnack('Speaker "$name" deleted');
+      } else if (response.statusCode == 404) {
+        // Already gone on the server — just refresh our list.
+        _showSnack('Speaker was not found on the server. List refreshed.');
+        setState(() => _selectedSpeaker = null);
+        await _loadSpeakers();
+      } else {
+        _showSnack('Could not delete speaker (server error ${response.statusCode})');
+      }
+    } catch (e) {
+      if (mounted) _showSnack('Could not reach the server to delete the speaker');
+    }
+  }
+
   Future<void> _pickAudioFile() async {
+    if (_isExtracting) return;
     final result = await FilePicker.platform.pickFiles(
       type: FileType.audio,
       withData: true,
@@ -87,7 +153,14 @@ class _ExtractionScreenState extends State<ExtractionScreen> {
       return;
     }
 
-    setState(() => _isExtracting = true);
+    setState(() {
+      _isExtracting = true;
+      _elapsedSeconds = 0;
+    });
+    _timer?.cancel();
+    _timer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted) setState(() => _elapsedSeconds++);
+    });
 
     try {
       debugPrint('DEBUG: starting extract request');
@@ -131,6 +204,8 @@ class _ExtractionScreenState extends State<ExtractionScreen> {
               matchConfidence: (result?['speaker_match_confidence'] as num?)?.toDouble(),
               numSpeakersDetected: result?['num_speakers_detected'] as int?,
               audioDuration: (result?['audio_duration'] as num?)?.toDouble(),
+              processingSeconds: (result?['processing_seconds'] as num?)?.toDouble(),
+              asrModel: result?['asr_model'] as String?,
               extractedAudioFilename: result?['extracted_audio_filename'] as String?,
               noisyAudioBytes: _audioFileBytes,
               enrollmentAudioFilename: result?['enrollment_audio_filename'] as String?,
@@ -144,6 +219,7 @@ class _ExtractionScreenState extends State<ExtractionScreen> {
         _showSnack('REAL ERROR: $e');
       }
     } finally {
+      _timer?.cancel();
       if (mounted) setState(() => _isExtracting = false);
     }
   }
@@ -180,19 +256,42 @@ class _ExtractionScreenState extends State<ExtractionScreen> {
                       padding: EdgeInsets.symmetric(vertical: 8),
                       child: Text('Loading enrolled speakers…', style: AppTheme.bodyDim),
                     )
-                  : DropdownButtonFormField<String>(
-                      initialValue: _selectedSpeaker,
-                      dropdownColor: AppTheme.card,
-                      style: const TextStyle(color: AppTheme.textPrimary, fontSize: 14),
-                      decoration: AppTheme.fieldDecoration(),
-                      hint: Text(
-                        _speakers.isEmpty ? 'No speakers enrolled yet' : 'Select enrolled speaker',
-                        style: AppTheme.bodyDim,
-                      ),
-                      items: _speakers
-                          .map((s) => DropdownMenuItem(value: s, child: Text(s)))
-                          .toList(),
-                      onChanged: (val) => setState(() => _selectedSpeaker = val),
+                  : Row(
+                      children: [
+                        Expanded(
+                          child: DropdownButtonFormField<String>(
+                            // New key whenever the list changes, so the field
+                            // resets properly after a speaker is deleted.
+                            key: ValueKey(_speakers.join('|')),
+                            isExpanded: true,
+                            initialValue: _selectedSpeaker,
+                            dropdownColor: AppTheme.card,
+                            style: const TextStyle(color: AppTheme.textPrimary, fontSize: 14),
+                            decoration: AppTheme.fieldDecoration(),
+                            hint: Text(
+                              _speakers.isEmpty ? 'No speakers enrolled yet' : 'Select enrolled speaker',
+                              style: AppTheme.bodyDim,
+                            ),
+                            items: _speakers
+                                .map((s) => DropdownMenuItem(value: s, child: Text(s)))
+                                .toList(),
+                            onChanged: _isExtracting
+                                ? null
+                                : (val) => setState(() => _selectedSpeaker = val),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        IconButton(
+                          tooltip: 'Delete selected speaker',
+                          onPressed: (_selectedSpeaker == null || _isExtracting)
+                              ? null
+                              : _deleteSelectedSpeaker,
+                          icon: Icon(
+                            Icons.delete_outline,
+                            color: _selectedSpeaker == null ? AppTheme.border : AppTheme.error,
+                          ),
+                        ),
+                      ],
                     ),
             ),
 
@@ -252,6 +351,14 @@ class _ExtractionScreenState extends State<ExtractionScreen> {
               loading: _isExtracting,
               onPressed: _isExtracting ? null : _extractVoice,
             ),
+            if (_isExtracting) ...[
+              const SizedBox(height: 16),
+              ProgressPanel(
+                title: 'Extracting and transcribing…',
+                elapsedSeconds: _elapsedSeconds,
+                note: 'Running on the server. This can take up to a minute or two on a CPU.',
+              ),
+            ],
             const SizedBox(height: 30),
           ],
         ),

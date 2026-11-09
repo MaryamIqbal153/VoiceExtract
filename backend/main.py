@@ -541,6 +541,14 @@ def get_speakers():
     return {"speakers": _list_speakers(SPEAKER_DIR)}
 
 
+@app.delete("/speakers/{speaker_name}", tags=["legacy"])
+def delete_legacy_speaker(speaker_name: str):
+    """Used by the Flutter app: permanently removes a speaker's voice sample and voiceprint."""
+    if not _delete_speaker(SPEAKER_DIR, speaker_name):
+        return JSONResponse({"status": "error", "message": "Speaker not found"}, status_code=404)
+    return {"status": "deleted", "speaker_id": _safe_name(speaker_name)}
+
+
 @app.get("/audio/{filename}", tags=["legacy"])
 def get_audio(filename: str):
     name = Path(filename).name   # blocks tricks like ../../

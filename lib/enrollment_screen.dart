@@ -1,3 +1,4 @@
+import 'dart:async' show TimeoutException, Timer;
 import 'dart:convert';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -27,6 +28,14 @@ class _EnrollmentScreenState extends State<EnrollmentScreen> {
   String? _recordedFilePath;
   String _statusMessage = 'No voice sample recorded yet';
   bool _uploadSuccess = false;
+  bool _statusIsError = false; // true -> the status box is shown in red
+  bool _statusIsWarning = false; // true -> the status box is shown in amber
+
+  // Recording timer: counts the length of the sample while recording.
+  static const double _minRecommendedSeconds = 3.0;
+  final Stopwatch _recordWatch = Stopwatch();
+  Timer? _recordTimer;
+  double? _lastRecordingSeconds; // length of the last recorded sample (not set for uploaded files)
   Uint8List? _recordedFileBytes;
   String? _recordedFileName;
   bool _hasEnrolledSpeakers = false;
@@ -71,6 +80,9 @@ Future<void> _checkExistingSpeakers() async {
         _recordedFileBytes = file.bytes;
         _recordedFileName  = file.name;
         _uploadSuccess      = false;
+        _statusIsError      = false;
+        _statusIsWarning    = false;
+        _lastRecordingSeconds = null;
         _statusMessage      = 'Sample loaded: ${file.name}';
         // Pre-fill the name field, but the user can still edit it freely.
         _nameController.text = _sanitizeSpeakerName(file.name);
@@ -85,14 +97,20 @@ Future<void> _checkExistingSpeakers() async {
       // Browser asks the user for mic permission itself.
       final ok = await _recorder.hasPermission();
       if (!ok) {
-        setState(() => _statusMessage =
-            'Microphone permission denied — allow it in the browser address bar');
+        setState(() {
+          _statusIsError = true;
+          _statusMessage =
+              'Microphone permission denied — allow it in the browser address bar';
+        });
         return;
       }
     } else {
       final micOk = await Permission.microphone.request();
       if (!micOk.isGranted) {
-        setState(() => _statusMessage = 'Microphone permission denied');
+        setState(() {
+          _statusIsError = true;
+          _statusMessage = 'Microphone permission denied';
+        });
         return;
       }
       final dir = await getTemporaryDirectory();
@@ -104,17 +122,38 @@ Future<void> _checkExistingSpeakers() async {
       path: path,
     );
 
+    _recordWatch
+      ..reset()
+      ..start();
+    _recordTimer?.cancel();
+    _recordTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
+      if (mounted) setState(() {}); // refresh the on-screen timer
+    });
+
     setState(() {
       _isRecording       = true;
       _recordedFilePath  = path.isEmpty ? null : path;
       _recordedFileBytes = null;   // clear any previously uploaded file's bytes
       _recordedFileName  = null;
       _uploadSuccess     = false;
+      _statusIsError     = false;
+      _statusIsWarning   = false;
+      _lastRecordingSeconds = null;
       _statusMessage     = 'Recording… speak clearly for 5–10 seconds';
     });
   }
 
   Future<void> _stopRecording() async {
+    _recordTimer?.cancel();
+    _recordWatch.stop();
+    final length = _recordWatch.elapsed.inMilliseconds / 1000.0;
+    final tooShort = length < _minRecommendedSeconds;
+    final shortMessage =
+        'Sample is only ${length.toStringAsFixed(1)} s long. A very short sample gives a '
+        'weak voiceprint — try 5–10 seconds. You can still enroll.';
+    final okMessage =
+        'Recording saved (${length.toStringAsFixed(0)} s)! Enter a name below, then tap Enroll.';
+
     final stoppedPath = await _recorder.stop();
 
     Uint8List? webBytes;
@@ -137,11 +176,17 @@ Future<void> _checkExistingSpeakers() async {
         _recordedFileBytes = webBytes;
         _recordedFileName  = webBytes != null ? 'voice_sample.wav' : null;
         _recordedFilePath  = webBytes != null ? stoppedPath : null;
-        _statusMessage = webBytes != null
-            ? 'Recording saved! Enter a name below, then tap Enroll.'
-            : 'Recording failed on this browser — please try again';
+        _statusIsError     = webBytes == null;
+        _statusIsWarning   = webBytes != null && tooShort;
+        _lastRecordingSeconds = webBytes != null ? length : null;
+        _statusMessage = webBytes == null
+            ? 'Recording failed on this browser — please try again'
+            : (tooShort ? shortMessage : okMessage);
       } else {
-        _statusMessage = 'Recording saved! Enter a name below, then tap Enroll.';
+        _statusIsError = false;
+        _statusIsWarning = tooShort;
+        _lastRecordingSeconds = length;
+        _statusMessage = tooShort ? shortMessage : okMessage;
       }
     });
   }
@@ -189,18 +234,26 @@ Future<void> _checkExistingSpeakers() async {
 
   Future<void> _uploadSample() async {
     if (_recordedFilePath == null && _recordedFileBytes == null) {
-      setState(() => _statusMessage = 'Please record or upload a voice sample first');
+      setState(() {
+        _statusIsError = true;
+        _statusMessage = 'Please record or upload a voice sample first';
+      });
       return;
     }
 
     final speakerName = _nameController.text.trim();
     if (speakerName.isEmpty) {
-      setState(() => _statusMessage = 'Please enter a name for this speaker');
+      setState(() {
+        _statusIsError = true;
+        _statusMessage = 'Please enter a name for this speaker';
+      });
       return;
     }
 
     setState(() {
       _isUploading   = true;
+      _statusIsError = false;
+      _statusIsWarning = false;
       _statusMessage = 'Checking speaker name…';
     });
 
@@ -233,6 +286,7 @@ Future<void> _checkExistingSpeakers() async {
       if (response.statusCode == 200) {
         setState(() {
           _uploadSuccess = true;
+          _statusIsError = false;
           _statusMessage = 'Speaker "$speakerName" enrolled successfully!';
         });
         if (mounted) {
@@ -241,28 +295,32 @@ Future<void> _checkExistingSpeakers() async {
         });
           await Future.delayed(const Duration(milliseconds: 800));
           if (mounted) {
-            Navigator.push(
+            await Navigator.push(
               context,
               MaterialPageRoute(builder: (_) => const ExtractionScreen()),
             );
+            // Back from the Extraction screen: speakers may have been deleted
+            // there, so re-check whether the "Skip to Extraction" link applies.
+            _checkExistingSpeakers();
           }
         }
       } else {
-        setState(() => _statusMessage = 'Server error: ${response.statusCode}');
+        setState(() {
+          _uploadSuccess = false;
+          _statusIsError = true;
+          _statusMessage = 'Server error: ${response.statusCode}';
+        });
       }
     } catch (e) {
-      setState(() {
-        _uploadSuccess = true;
-        _statusMessage = 'Demo mode: sample ready (no server yet)';
-      });
+      // No fake "demo mode" success any more: tell the user what really happened.
       if (mounted) {
-        await Future.delayed(const Duration(milliseconds: 800));
-        if (mounted) {
-          Navigator.push(
-            context,
-            MaterialPageRoute(builder: (_) => const ExtractionScreen()),
-          );
-        }
+        setState(() {
+          _uploadSuccess = false;
+          _statusIsError = true;
+          _statusMessage = e is TimeoutException
+              ? 'The server took too long to respond. Please try again.'
+              : 'Could not reach the server. Check that the backend is running, then try again.';
+        });
       }
     } finally {
       if (mounted) setState(() => _isUploading = false);
@@ -271,10 +329,38 @@ Future<void> _checkExistingSpeakers() async {
 
   @override
   void dispose() {
+    _recordTimer?.cancel();
     _recorder.dispose();
     _nameController.dispose();
     super.dispose();
   }
+
+  Color get _statusColor => _statusIsError
+      ? AppTheme.error
+      : _statusIsWarning
+          ? AppTheme.warning
+          : (_uploadSuccess ? AppTheme.accentSolid : AppTheme.textSecondary);
+
+  Color get _statusBackground => _statusIsError
+      ? AppTheme.errorBg
+      : _statusIsWarning
+          ? AppTheme.warningBg
+          : (_uploadSuccess ? const Color(0xFFE6F5F0) : AppTheme.card);
+
+  Color get _statusBorder => _statusIsError
+      ? AppTheme.error
+      : _statusIsWarning
+          ? AppTheme.warning
+          : (_uploadSuccess ? AppTheme.accentSolid : AppTheme.border);
+
+  IconData get _statusIcon => _statusIsError
+      ? Icons.error_outline
+      : _statusIsWarning
+          ? Icons.warning_amber_rounded
+          : (_uploadSuccess ? Icons.check_circle_outline : Icons.info_outline);
+
+  String _formatSeconds(int seconds) =>
+      '${seconds ~/ 60}:${(seconds % 60).toString().padLeft(2, '0')}';
 
   @override
   Widget build(BuildContext context) {
@@ -365,13 +451,18 @@ Future<void> _checkExistingSpeakers() async {
                   ),
                   if (_isRecording) ...[
                     const SizedBox(height: 8),
-                    const Text('🔴  Recording in progress…',
-                        style: TextStyle(color: AppTheme.error, fontSize: 13)),
+                    Text('🔴  Recording…  ${_formatSeconds(_recordWatch.elapsed.inSeconds)}',
+                        style: const TextStyle(
+                            color: AppTheme.error, fontSize: 14, fontWeight: FontWeight.w600)),
                   ],
                   if (_recordedFilePath != null && !_isRecording) ...[
                     const SizedBox(height: 8),
-                    const Text('✅  Sample recorded and ready',
-                        style: TextStyle(color: AppTheme.accentSolid, fontSize: 13)),
+                    Text(
+                      _lastRecordingSeconds != null
+                          ? '✅  Sample recorded (${_lastRecordingSeconds!.toStringAsFixed(0)} s) and ready'
+                          : '✅  Sample recorded and ready',
+                      style: const TextStyle(color: AppTheme.accentSolid, fontSize: 13),
+                    ),
                   ],
                   const SizedBox(height: 16),
                   TextButton.icon(
@@ -400,30 +491,24 @@ Future<void> _checkExistingSpeakers() async {
 
             const SizedBox(height: 24),
 
-            // status box
+            // status box (red when something went wrong)
             Container(
               width: double.infinity,
               padding: const EdgeInsets.all(14),
               decoration: BoxDecoration(
-                color: _uploadSuccess ? const Color(0xFFE6F5F0) : AppTheme.card,
+                color: _statusBackground,
                 borderRadius: BorderRadius.circular(12),
-                border: Border.all(
-                  color: _uploadSuccess ? AppTheme.accentSolid : AppTheme.border,
-                ),
+                border: Border.all(color: _statusBorder),
               ),
               child: Row(
                 children: [
-                  Icon(
-                    _uploadSuccess ? Icons.check_circle_outline : Icons.info_outline,
-                    color: _uploadSuccess ? AppTheme.accentSolid : AppTheme.textSecondary,
-                    size: 18,
-                  ),
+                  Icon(_statusIcon, color: _statusColor, size: 18),
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
                       _statusMessage,
                       style: TextStyle(
-                        color: _uploadSuccess ? AppTheme.accentSolid : AppTheme.textSecondary,
+                        color: _statusColor,
                         fontSize: 13,
                       ),
                     ),
@@ -443,11 +528,13 @@ Future<void> _checkExistingSpeakers() async {
             if (_hasEnrolledSpeakers) ...[
               const SizedBox(height: 12),
               TextButton(
-                onPressed: () {
-                  Navigator.push(
+                onPressed: () async {
+                  await Navigator.push(
                     context,
                     MaterialPageRoute(builder: (_) => const ExtractionScreen()),
                   );
+                  // Speakers may have been deleted on the Extraction screen.
+                  _checkExistingSpeakers();
                 },
                 child: const Text(
                   'Already enrolled someone? Skip to Extraction →',
