@@ -179,7 +179,7 @@ def main():
     p.add_argument("--url", default="http://localhost:8000", help="server address")
     p.add_argument("--seconds", type=float, default=8.0, help="length of each recorded chunk")
     p.add_argument("--language", default="ur", help="spoken language code")
-    p.add_argument("--min-confidence", type=float, default=0.20,
+    p.add_argument("--min-confidence", type=float, default=0.30,
                    help="do not type if the speaker match is below this")
     p.add_argument("--silence", type=float, default=30.0,
                    help="chunks quieter than this are skipped")

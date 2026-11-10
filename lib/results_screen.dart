@@ -49,11 +49,11 @@ class ResultsScreen extends StatefulWidget {
 
 class _ResultsScreenState extends State<ResultsScreen> {
   // Speaker-match thresholds (on the confidence rounded to 2 decimals, as displayed):
-  //   below 0.40        -> Voice not detected
-  //   0.40 to 0.60      -> Possible match
-  //   above 0.60        -> Good match
-  static const double _possibleMatchFrom = 0.40;
-  static const double _goodMatchAbove = 0.60;
+  //   below 0.30        -> Voice not detected
+  //   0.30 to 0.50      -> Possible match
+  //   above 0.50        -> Good match
+  static const double _possibleMatchFrom = 0.30;
+  static const double _goodMatchAbove = 0.50;
 
   final AudioPlayer _player = AudioPlayer();
 
