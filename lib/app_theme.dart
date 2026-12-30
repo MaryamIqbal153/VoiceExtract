@@ -203,3 +203,78 @@ class SectionCard extends StatelessWidget {
     );
   }
 }
+
+/// Progress panel for long server jobs (extraction, upload, ...).
+/// The bar keeps moving (it is "indeterminate" because the server does not
+/// report real percentages) and a timer shows how long the job has run.
+class ProgressPanel extends StatelessWidget {
+  final String title;
+  final int elapsedSeconds;
+  final String? note;
+
+  const ProgressPanel({
+    super.key,
+    required this.title,
+    required this.elapsedSeconds,
+    this.note,
+  });
+
+  String get _elapsedText {
+    final minutes = elapsedSeconds ~/ 60;
+    final seconds = (elapsedSeconds % 60).toString().padLeft(2, '0');
+    return '$minutes:$seconds';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: AppTheme.card,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: AppTheme.accentSolid),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  title,
+                  style: const TextStyle(
+                    color: AppTheme.textPrimary,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              Text(
+                _elapsedText,
+                style: const TextStyle(
+                  color: AppTheme.accentSolid,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(4),
+            child: const LinearProgressIndicator(
+              minHeight: 6,
+              color: AppTheme.accentSolid,
+              backgroundColor: AppTheme.border,
+            ),
+          ),
+          if (note != null) ...[
+            const SizedBox(height: 10),
+            Text(note!, style: AppTheme.bodyDim),
+          ],
+        ],
+      ),
+    );
+  }
+}

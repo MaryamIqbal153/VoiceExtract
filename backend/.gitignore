@@ -7,3 +7,5 @@ flutter_log.txt
 *.log
 *.pt
 *.zip
+data/
+models/
